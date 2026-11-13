@@ -1,0 +1,11 @@
+Hello {{ customer_name }},
+
+Your booking has been administratively cancelled.
+
+Booking Reference: {{ booking_reference }}
+Reason: {{ cancellation_reason }}
+
+If you have any questions, please contact our support team.
+
+Thank you,
+The MyStudio Team

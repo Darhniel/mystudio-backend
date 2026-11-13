@@ -1,0 +1,9 @@
+<p>Hello {{ customer_name }},</p>
+<p>Your studio booking is awaiting payment. Please complete your payment within 10 minutes to secure your reservation.
+</p>
+<p><strong>Booking Reference:</strong> {{ booking_reference }}</p>
+<p><strong>Studio:</strong> {{ studio_name }}</p>
+<p><strong>Date & Time:</strong> {{ start_time }} to {{ end_time }}</p>
+<p><strong>Total Amount:</strong> ₦{{ total_amount_naira }}</p>
+<p>Click here to pay: <a href="{{ payment_url }}">{{ payment_url }}</a></p>
+<p>Thank you,<br>The MyStudio Team</p>

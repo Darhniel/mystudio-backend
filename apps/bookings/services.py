@@ -27,6 +27,9 @@ from apps.bookings.selectors import (
 from apps.equipment.models import Equipment
 from apps.studios.models import Studio
 
+from apps.notifications.services import queue_email_task
+from config import settings
+
 logger = logging.getLogger("mystudio.bookings")
 
 STUDIO_OPEN_HOUR = 9
@@ -229,6 +232,25 @@ def create_booking(
                 subtotal_kobo=be_data["subtotal_kobo"],
             )
 
+        transaction.on_commit(
+            lambda: queue_email_task(
+                event_idempotency_key=f"awaiting_{booking.reference}",
+                recipient_email=booking.customer_email,
+                notification_type="awaiting_payment",
+                booking_reference=booking.reference,
+                template_name="awaiting_payment",
+                context={
+                    "subject": f"Action Required: Complete Payment for Booking {booking.reference}",
+                    "customer_name": booking.customer_full_name,
+                    "booking_reference": booking.reference,
+                    "studio_name": locked_studio.name,
+                    "start_time": booking.start_time.strftime("%Y-%m-%d %H:%M"),
+                    "end_time": booking.end_time.strftime("%Y-%m-%d %H:%M"),
+                    "total_amount_naira": f"{booking.total_amount_kobo / 100:,.2f}",
+                    "payment_url": f"{getattr(settings, 'PAYSTACK_CALLBACK_URL', '')}?ref={booking.reference}",
+                },
+            )
+        )
         return booking
 
 
@@ -281,6 +303,26 @@ def expire_pending_bookings_batch(batch_size: int = 100) -> int:
                         locked_booking.status = BookingStatus.EXPIRED
                         locked_booking.save(update_fields=["status", "updated_at"])
                         total_expired += 1
+
+                        b_ref = locked_booking.reference
+                        c_name = locked_booking.customer_full_name
+                        c_email = locked_booking.customer_email
+
+                        # Queue expiration email
+                        transaction.on_commit(
+                            lambda ref=b_ref, name=c_name, email=c_email: queue_email_task(
+                                event_idempotency_key=f"expired_{ref}_{timezone.now().timestamp()}",
+                                recipient_email=email,
+                                notification_type="expired",
+                                booking_reference=ref,
+                                template_name="expired",
+                                context={
+                                    "subject": f"Booking Expired: {ref}",
+                                    "customer_name": name,
+                                    "booking_reference": ref,
+                                },
+                            )
+                        )
             except Exception as e:
                 logger.error(
                     f"Failed to expire booking {booking.reference}: {e}",
@@ -314,6 +356,23 @@ def cancel_booking(*, booking: Booking, reason: str = "", cancelled_by=None) -> 
 
     booking.status = BookingStatus.CANCELLED
     booking.save(update_fields=["status", "updated_at"])
+
+    transaction.on_commit(
+        lambda: queue_email_task(
+            event_idempotency_key=f"cancelled_{booking.reference}_{timezone.now().timestamp()}",
+            recipient_email=booking.customer_email,
+            notification_type="cancelled",
+            booking_reference=booking.reference,
+            template_name="cancelled",
+            context={
+                "subject": f"Booking Cancelled: {booking.reference}",
+                "customer_name": booking.customer_full_name,
+                "booking_reference": booking.reference,
+                "cancellation_reason": reason or "Administrative cancellation",
+            },
+        )
+    )
+
     logger.info(f"Booking {booking.reference} cancelled. Reason: {reason}")
     return booking
 
@@ -413,6 +472,25 @@ def expire_pending_bookings(batch_size: int = 100) -> int:
                         locked_booking.status = BookingStatus.EXPIRED
                         locked_booking.save(update_fields=["status", "updated_at"])
                         total_expired += 1
+
+                        b_ref = locked_booking.reference
+                        c_name = locked_booking.customer_full_name
+                        c_email = locked_booking.customer_email
+
+                        transaction.on_commit(
+                            lambda ref=b_ref, name=c_name, email=c_email: queue_email_task(
+                                event_idempotency_key=f"expired_{ref}_{timezone.now().timestamp()}",
+                                recipient_email=email,
+                                notification_type="expired",
+                                booking_reference=ref,
+                                template_name="expired",
+                                context={
+                                    "subject": f"Booking Expired: {ref}",
+                                    "customer_name": name,
+                                    "booking_reference": ref,
+                                },
+                            )
+                        )
             except Exception as e:
                 logger.error(
                     f"Failed to expire booking {booking.reference}: {e}",

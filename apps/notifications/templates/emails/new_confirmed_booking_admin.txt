@@ -1,0 +1,7 @@
+A new booking has been confirmed.
+
+Reference: {{ booking_reference }}
+Customer: {{ customer_name }} ({{ customer_email }})
+Studio: {{ studio_name }}
+Time: {{ start_time }} to {{ end_time }}
+Amount: NGN {{ total_amount_naira }}

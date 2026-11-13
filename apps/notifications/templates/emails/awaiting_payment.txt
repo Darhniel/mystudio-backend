@@ -1,0 +1,12 @@
+Hello {{ customer_name }},
+
+Your studio booking is awaiting payment. Please complete your payment within 10 minutes to secure your reservation.
+
+Booking Reference: {{ booking_reference }}
+Studio: {{ studio_name }}
+Date & Time: {{ start_time }} to {{ end_time }}
+Total Amount: NGN {{ total_amount_naira }}
+Click here to pay: {{ payment_url }}
+
+Thank you,
+The MyStudio Team

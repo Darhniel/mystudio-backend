@@ -1,0 +1,10 @@
+Hello {{ customer_name }},
+
+Your booking hold has expired because payment was not completed within the 10-minute window.
+
+Booking Reference: {{ booking_reference }}
+
+If you still wish to book this studio, please visit our website to check availability and create a new booking.
+
+Thank you,
+The MyStudio Team

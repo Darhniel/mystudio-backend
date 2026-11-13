@@ -1,0 +1,14 @@
+Hello {{ customer_name }},
+
+Great news! Your payment was successful and your booking is confirmed.
+
+Booking Reference: {{ booking_reference }}
+Studio: {{ studio_name }}
+Date & Time: {{ start_time }} to {{ end_time }}
+Amount Paid: NGN {{ total_amount_naira }}
+Payment Method: {{ payment_channel|title }}
+
+We look forward to hosting you!
+
+Thank you,
+The MyStudio Team

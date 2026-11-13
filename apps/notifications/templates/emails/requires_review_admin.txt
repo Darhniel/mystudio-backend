@@ -1,0 +1,8 @@
+ACTION REQUIRED: A late payment was successful, but the requested slot is no longer available.
+
+Reference: {{ booking_reference }}
+Customer: {{ customer_name }} ({{ customer_email }})
+Amount Paid: NGN {{ total_amount_naira }}
+Reason: {{ review_reason }}
+
+Please review this in the admin dashboard and process a refund if necessary.

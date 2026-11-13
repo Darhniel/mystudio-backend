@@ -102,6 +102,7 @@ PROJECT_APPS = [
     "apps.bookings",
     "apps.payments",
     "apps.dashboard",
+    "apps.notifications",
 ]
 
 INSTALLED_APPS = DJANGO_APPS + THIRD_PARTY_APPS + PROJECT_APPS
@@ -415,3 +416,12 @@ PAYSTACK_CALLBACK_URL = env.str(
     default="http://localhost:3000/payment/callback",
 )
 PAYSTACK_ENVIRONMENT = env.str("PAYSTACK_ENVIRONMENT", default="test")
+
+# ---------------------------------------------------------------------------
+# Email (Resend)
+# ---------------------------------------------------------------------------
+RESEND_API_KEY = env.str("RESEND_API_KEY", default="re_test_placeholder")
+MYSTUDIO_OPERATIONS_EMAIL = env.str(
+    "MYSTUDIO_OPERATIONS_EMAIL", 
+    default="operations@mystudio.ng"
+)

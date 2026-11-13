@@ -28,6 +28,7 @@ from apps.payments.models import (
 )
 from apps.payments import webhook_utils
 from apps.payments import paystack_client
+from apps.notifications.services import queue_email_task
 
 logger = logging.getLogger("mystudio.payments")
 
@@ -298,6 +299,8 @@ def verify_and_process_payment(*, reference: str, access_token: str) -> dict:
                 ):
                     can_fulfill = True
 
+            
+
             if can_fulfill:
                 # Auto-confirm (whether within hold period or late but still available)
                 locked_booking.status = BookingStatus.CONFIRMED
@@ -306,12 +309,93 @@ def verify_and_process_payment(*, reference: str, access_token: str) -> dict:
                 logger.info(
                     f"Booking {locked_booking.reference} confirmed via verified payment {reference}"
                 )
+
+                b_ref = locked_booking.reference
+                c_email = locked_booking.customer_email
+                c_name = locked_booking.customer_full_name
+                s_name = locked_booking.studio.name
+                s_time = locked_booking.start_time.strftime("%Y-%m-%d %H:%M")
+                e_time = locked_booking.end_time.strftime("%Y-%m-%d %H:%M")
+                amt = f"{locked_payment.amount_kobo / 100:,.2f}"
+                chan = locked_payment.payment_channel or "Card"
+                p_ref = locked_payment.paystack_reference
+                ops_email = getattr(settings, "MYSTUDIO_OPERATIONS_EMAIL", "operations@mystudio.ng")
+
+                # Queue emails AFTER transaction commits
+                transaction.on_commit(
+                    lambda: queue_email_task(
+                        event_idempotency_key=f"confirm_{b_ref}_{p_ref}",
+                        recipient_email=c_email,
+                        notification_type="booking_confirmed_and_receipt",
+                        booking_reference=b_ref,
+                        payment_reference=p_ref,
+                        template_name="confirmed_and_receipt",
+                        context={
+                            "subject": f"Booking Confirmed & Payment Receipt: {b_ref}",
+                            "customer_name": c_name,
+                            "booking_reference": b_ref,
+                            "studio_name": s_name,
+                            "start_time": s_time,
+                            "end_time": e_time,
+                            "total_amount_naira": amt,
+                            "payment_channel": chan,
+                        },
+                    )
+                )
+
+                transaction.on_commit(
+                    lambda: queue_email_task(
+                        event_idempotency_key=f"admin_confirm_{b_ref}_{p_ref}",
+                        recipient_email=ops_email,
+                        notification_type="admin_new_confirmed_booking",
+                        booking_reference=b_ref,
+                        payment_reference=p_ref,
+                        template_name="new_confirmed_booking_admin",
+                        context={
+                            "subject": f"New Confirmed Booking: {b_ref}",
+                            "booking_reference": b_ref,
+                            "customer_name": c_name,
+                            "customer_email": c_email,
+                            "studio_name": s_name,
+                            "start_time": s_time,
+                            "end_time": e_time,
+                            "total_amount_naira": amt,
+                        },
+                    )
+                )
             else:
                 # Late payment where slot is taken: flag for manual review
                 locked_payment.status = PaymentStatus.REQUIRES_REVIEW
                 locked_payment.review_reason = (
                     "Late payment: requested slot is no longer available."
                 )
+                b_ref = locked_booking.reference
+                c_name = locked_booking.customer_full_name
+                c_email = locked_booking.customer_email
+                amt = f"{locked_payment.amount_kobo / 100:,.2f}"
+                reason = locked_payment.review_reason
+                ops_email = getattr(settings, "MYSTUDIO_OPERATIONS_EMAIL", "operations@mystudio.ng")
+
+                # Queue manual review alert to operations
+                transaction.on_commit(
+                    lambda: queue_email_task(
+                        event_idempotency_key=f"admin_review_{b_ref}_{locked_payment.id}",
+                        recipient_email=ops_email,
+                        notification_type="admin_requires_review",
+                        booking_reference=b_ref,
+                        payment_reference=locked_payment.paystack_reference,
+                        template_name="requires_review_admin",
+                        context={
+                            "subject": f"ACTION REQUIRED: Late Payment Review for {b_ref}",
+                            "booking_reference": b_ref,
+                            "customer_name": c_name,
+                            "customer_email": c_email,
+                            "total_amount_naira": amt,
+                            "review_reason": reason,
+                        },
+                    )
+                )
+
                 logger.warning(
                     f"Payment {reference} succeeded, but booking {locked_booking.reference} "
                     f"slot is no longer available. Flagged for review."
