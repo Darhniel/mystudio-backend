@@ -196,7 +196,8 @@ def test_public_booking_retrieve_success(studio, tomorrow, api_client):
     )
 
     response = api_client.get(
-        f"/api/v1/bookings/{booking.reference}/", {"token": booking.access_token}
+        f"/api/v1/bookings/{booking.reference}/",
+        HTTP_X_BOOKING_TOKEN=booking.access_token,
     )
 
     assert response.status_code == 200
@@ -225,7 +226,8 @@ def test_public_booking_retrieve_invalid_token(studio, tomorrow, api_client):
     )
 
     response = api_client.get(
-        f"/api/v1/bookings/{booking.reference}/", {"token": "invalid-token"}
+        f"/api/v1/bookings/{booking.reference}/",
+        HTTP_X_BOOKING_TOKEN="invalid-token",
     )
 
     assert response.status_code == 403
@@ -323,6 +325,31 @@ def test_public_booking_retrieve_accepts_token_header(studio, tomorrow, api_clie
 
     assert response.status_code == 200
     assert response.data["booking_reference"] == booking.reference
+
+
+def test_query_string_tokens_are_no_longer_accepted(studio, tomorrow, api_client):
+    booking = Booking.objects.create(
+        studio=studio,
+        customer_full_name="Test",
+        customer_email="test@example.com",
+        customer_phone="123",
+        start_time=make_aware_datetime(tomorrow, 10),
+        end_time=make_aware_datetime(tomorrow, 12),
+        duration_hours=2,
+        studio_hourly_price_kobo=250_000,
+        studio_subtotal_kobo=500_000,
+        equipment_subtotal_kobo=0,
+        total_amount_kobo=500_000,
+        status=BookingStatus.PENDING_PAYMENT,
+        payment_hold_expires_at=timezone.now() + timedelta(minutes=10),
+        terms_accepted_at=timezone.now(),
+    )
+
+    response = api_client.get(
+        f"/api/v1/bookings/{booking.reference}/?token={booking.access_token}"
+    )
+
+    assert response.status_code == 403
 
 
 def test_booking_creation_is_throttled(studio, tomorrow, api_client, monkeypatch):

@@ -3,78 +3,133 @@
 These functions are pure: they take inputs, return data, and never mutate state.
 They are used by the service layer for validation and by the API layer for
 public availability endpoints.
+
+Availability is computed in two bulk queries (bookings and blocks) and then
+filtered in memory, rather than issuing one ``EXISTS`` query per candidate
+slot. A day has at most a handful of hours, so this is both simpler and
+materially cheaper.
 """
 
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 
 from django.db import models
 from django.utils import timezone
 
 from apps.bookings.models import BlockedSlot, Booking, BookingEquipment, BookingStatus
+from apps.bookings.utils import MAX_BOOKING_DURATION_HOURS, studio_operating_hours
 from apps.studios.models import Studio
 
-STUDIO_OPEN_HOUR = 9
-STUDIO_CLOSE_HOUR = 18
+
+def _active_booking_filter(now, *, prefix: str = ""):
+    """Q object matching bookings that currently hold inventory.
+
+    ``prefix`` is ``"booking__"`` when filtering through ``BookingEquipment``.
+    """
+    return models.Q(**{f"{prefix}status": BookingStatus.CONFIRMED}) | models.Q(
+        **{
+            f"{prefix}status": BookingStatus.PENDING_PAYMENT,
+            f"{prefix}payment_hold_expires_at__gt": now,
+        }
+    )
+
+
+def get_studio_availability_slots(
+    *, studio: Studio, date: date, duration_hours: int = 1
+) -> list[dict]:
+    """Return every candidate slot for a date with its availability.
+
+    Each entry is ``{"start_time": "HH:MM", "end_time": "HH:MM",
+    "available": bool}``. Slots that do not fit inside the studio's operating
+    hours are omitted entirely; slots that fit but are occupied are returned
+    with ``available=False`` so the frontend can show them greyed out.
+    """
+    if duration_hours < 1 or duration_hours > MAX_BOOKING_DURATION_HOURS:
+        return []
+
+    open_hour, close_hour = studio_operating_hours(studio)
+    latest_start_hour = close_hour - duration_hours
+    if latest_start_hour < open_hour:
+        return []
+
+    tz = timezone.get_current_timezone()
+    day_start = timezone.make_aware(
+        datetime.combine(date, time(open_hour, 0)), tz
+    )
+    day_end = timezone.make_aware(datetime.combine(date, time(close_hour, 0)), tz)
+    now = timezone.now()
+
+    busy_periods = list(
+        Booking.objects.filter(
+            studio=studio,
+            start_time__lt=day_end,
+            end_time__gt=day_start,
+        )
+        .filter(_active_booking_filter(now))
+        .values_list("start_time", "end_time")
+    )
+    busy_periods.extend(
+        BlockedSlot.objects.filter(
+            studio=studio,
+            start_time__lt=day_end,
+            end_time__gt=day_start,
+        ).values_list("start_time", "end_time")
+    )
+
+    slots = []
+    for hour in range(open_hour, latest_start_hour + 1):
+        slot_start = timezone.make_aware(
+            datetime.combine(date, time(hour, 0)), tz
+        )
+        slot_end = slot_start + timedelta(hours=duration_hours)
+        has_conflict = any(
+            busy_start < slot_end and busy_end > slot_start
+            for busy_start, busy_end in busy_periods
+        )
+        slots.append(
+            {
+                "start_time": f"{hour:02d}:00",
+                "end_time": f"{hour + duration_hours:02d}:00",
+                "available": not has_conflict,
+            }
+        )
+
+    return slots
 
 
 def get_studio_availability(
-    *, studio: Studio, date: datetime.date, duration_hours: int = 1
+    *, studio: Studio, date: date, duration_hours: int = 1
 ) -> list[str]:
-    """Return a list of available start times (HH:MM) for a given date and duration.
+    """Return the available start times (``HH:MM``) for a date and duration.
 
-    Operating hours are 09:00 to 18:00. A slot is available if:
-    1. The requested duration fits within operating hours (start + duration <= 18:00).
-    2. No confirmed or unexpired pending booking overlaps with the requested period.
-    3. No administrative block covers the requested period.
-
-    Args:
-        studio: The studio to check.
-        date: The date to check availability for.
-        duration_hours: The requested booking duration in hours (default: 1).
-
-    Returns:
-        A list of available start times in "HH:MM" format.
+    Kept as a convenience wrapper over :func:`get_studio_availability_slots`
+    for callers that only need the bookable start times.
     """
-    available_slots = []
-    tz = timezone.get_current_timezone()
-
-    # Calculate the latest possible start time that fits the duration
-    latest_start_hour = STUDIO_CLOSE_HOUR - duration_hours
-    if latest_start_hour < STUDIO_OPEN_HOUR:
-        # Duration is too long to fit in operating hours
-        return []
-
-    for hour in range(STUDIO_OPEN_HOUR, latest_start_hour + 1):
-        slot_start = timezone.make_aware(datetime.combine(date, time(hour, 0)), tz)
-        slot_end = slot_start + timedelta(hours=duration_hours)
-
-        has_conflict = (
-            Booking.objects.filter(
-                studio=studio,
-                status__in=[BookingStatus.PENDING_PAYMENT, BookingStatus.CONFIRMED],
-                start_time__lt=slot_end,
-                end_time__gt=slot_start,
-            )
-            .filter(
-                # Only consider unexpired pending bookings
-                models.Q(status=BookingStatus.CONFIRMED)
-                | models.Q(
-                    status=BookingStatus.PENDING_PAYMENT,
-                    payment_hold_expires_at__gt=timezone.now(),
-                )
-            )
-            .exists()
-            or BlockedSlot.objects.filter(
-                studio=studio,
-                start_time__lt=slot_end,
-                end_time__gt=slot_start,
-            ).exists()
+    return [
+        slot["start_time"]
+        for slot in get_studio_availability_slots(
+            studio=studio, date=date, duration_hours=duration_hours
         )
+        if slot["available"]
+    ]
 
-        if not has_conflict:
-            available_slots.append(f"{hour:02d}:00")
 
-    return available_slots
+def get_overlapping_bookings(
+    *, studio: Studio, start_time: datetime, end_time: datetime, exclude_booking_id=None
+):
+    """Return bookings that overlap with the given time range.
+
+    Only considers bookings that hold inventory: confirmed or unexpired pending.
+    Uses the overlap condition: new_start < existing_end AND new_end > existing_start.
+    """
+    now = timezone.now()
+    overlapping_bookings = Booking.objects.filter(
+        studio=studio,
+        start_time__lt=end_time,
+        end_time__gt=start_time,
+    ).filter(_active_booking_filter(now))
+    if exclude_booking_id is not None:
+        overlapping_bookings = overlapping_bookings.exclude(id=exclude_booking_id)
+    return overlapping_bookings
 
 
 def get_overlapping_bookings(
@@ -139,13 +194,7 @@ def get_booked_equipment_quantities(
 
     lines = (
         equipment_bookings
-        .filter(
-            models.Q(booking__status=BookingStatus.CONFIRMED)
-            | models.Q(
-                booking__status=BookingStatus.PENDING_PAYMENT,
-                booking__payment_hold_expires_at__gt=now,
-            )
-        )
+        .filter(_active_booking_filter(now, prefix="booking__"))
         .values("equipment_id")
         .annotate(total=models.Sum("quantity"))
     )

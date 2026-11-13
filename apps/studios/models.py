@@ -48,6 +48,22 @@ class Studio(UUIDTimeStampedModel, DeactivateOnDeleteModel):
         ],
         help_text="Maximum number of people allowed in the studio.",
     )
+    open_hour = models.PositiveSmallIntegerField(
+        default=9,
+        validators=[
+            MinValueValidator(0),
+            MaxValueValidator(23),
+        ],
+        help_text="Hour of the day (0-23) when the studio opens for bookings.",
+    )
+    close_hour = models.PositiveSmallIntegerField(
+        default=18,
+        validators=[
+            MinValueValidator(1),
+            MaxValueValidator(23),
+        ],
+        help_text="Hour of the day (1-23) when the studio closes for bookings.",
+    )
     amenities = models.JSONField(
         default=list,
         blank=True,
@@ -73,6 +89,10 @@ class Studio(UUIDTimeStampedModel, DeactivateOnDeleteModel):
                 condition=models.Q(capacity__gte=1),
                 name="studio_capacity_positive",
             ),
+            models.CheckConstraint(
+                condition=models.Q(close_hour__gt=models.F("open_hour")),
+                name="studio_close_after_open",
+            ),
             models.UniqueConstraint(
                 Lower("slug"),
                 name="studio_unique_lower_slug",
@@ -92,6 +112,15 @@ class Studio(UUIDTimeStampedModel, DeactivateOnDeleteModel):
         if self.amenities is None:
             raise ValidationError(
                 {"amenities": "Amenities cannot be null; use an empty list."}
+            )
+
+        if (
+            self.open_hour is not None
+            and self.close_hour is not None
+            and self.open_hour >= self.close_hour
+        ):
+            raise ValidationError(
+                {"close_hour": "Closing hour must be later than opening hour."}
             )
 
     def save(self, *args, **kwargs):
@@ -160,13 +189,6 @@ class StudioImage(UUIDTimeStampedModel):
             models.Index(
                 fields=["studio", "display_order"],
                 name="studioimage_order_idx",
-            ),
-        ]
-
-        constraints = [
-            models.UniqueConstraint(
-                fields=["studio", "display_order"],
-                name="unique_studio_image_order",
             ),
         ]
 

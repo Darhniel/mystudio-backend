@@ -83,17 +83,10 @@ class PaymentVerifyAPIView(generics.CreateAPIView):
     parameters=[
         OpenApiParameter(
             name=BOOKING_TOKEN_HEADER,
-            description="Secure access token for the booking (preferred).",
-            required=False,
+            description="High-entropy booking access token.",
+            required=True,
             type=OpenApiTypes.STR,
             location=OpenApiParameter.HEADER,
-        ),
-        OpenApiParameter(
-            name="booking_access_token",
-            description="Deprecated: send the token as X-Booking-Token instead.",
-            required=False,
-            type=OpenApiTypes.STR,
-            location=OpenApiParameter.QUERY,
         ),
     ],
 )
@@ -113,9 +106,7 @@ class PaymentStatusAPIView(generics.RetrieveAPIView):
 
     def retrieve(self, request, *args, **kwargs):
         instance = self.get_object()
-        token = get_booking_token(
-            request, query_param="booking_access_token"
-        )
+        token = get_booking_token(request)
 
         if not token or not secrets.compare_digest(
             token, instance.booking.access_token

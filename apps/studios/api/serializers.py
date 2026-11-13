@@ -64,6 +64,8 @@ class StudioListSerializer(serializers.ModelSerializer):
             "short_description",
             "hourly_rate_kobo",
             "capacity",
+            "open_hour",
+            "close_hour",
             "amenities",
             "primary_image",
             "image_count",
@@ -103,6 +105,8 @@ class StudioDetailSerializer(serializers.ModelSerializer):
             "description",
             "hourly_rate_kobo",
             "capacity",
+            "open_hour",
+            "close_hour",
             "amenities",
             "images",
             "created_at",
@@ -154,6 +158,8 @@ class StudioAdminSerializer(serializers.ModelSerializer):
             "description",
             "hourly_rate_kobo",
             "capacity",
+            "open_hour",
+            "close_hour",
             "amenities",
             "is_active",
             "images",
@@ -164,6 +170,19 @@ class StudioAdminSerializer(serializers.ModelSerializer):
         extra_kwargs = {
             "description": {"required": False, "allow_blank": True},
         }
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+
+        # A PATCH may change only one side of the window, so compare the
+        # effective values rather than requiring both fields in the payload.
+        open_hour = attrs.get("open_hour", getattr(self.instance, "open_hour", 9))
+        close_hour = attrs.get("close_hour", getattr(self.instance, "close_hour", 18))
+        if open_hour >= close_hour:
+            raise serializers.ValidationError(
+                {"close_hour": "Closing hour must be later than opening hour."}
+            )
+        return attrs
 
     def validate_amenities(self, value):
         validate_amenities(value)

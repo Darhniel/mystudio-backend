@@ -1,10 +1,8 @@
 """API views for bookings and blocked slots."""
 
 import secrets
-from datetime import datetime, time, timedelta
+from datetime import datetime
 
-from django.db import models
-from django.utils import timezone
 from rest_framework import generics, status
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
@@ -19,7 +17,8 @@ from apps.bookings.api.serializers import (
     BookingCreateSerializer,
     BookingResponseSerializer,
 )
-from apps.bookings.models import BlockedSlot, Booking, BookingStatus
+from apps.bookings.models import BlockedSlot, Booking
+from apps.bookings.utils import max_booking_duration_hours
 from apps.common.api.guest_tokens import BOOKING_TOKEN_HEADER, get_booking_token
 from apps.studios.models import Studio
 
@@ -34,7 +33,7 @@ from apps.studios.models import Studio
         ),
         OpenApiParameter(
             name="duration_hours",
-            description="Integer between 1 and 9",
+            description="Integer between 1 and the studio's maximum (up to 9)",
             required=False,
             type=OpenApiTypes.INT,
         ),
@@ -78,55 +77,32 @@ class PublicStudioAvailabilityAPIView(generics.RetrieveAPIView):
 
         try:
             duration_hours = int(duration_str)
-            if duration_hours < 1 or duration_hours > 9:
-                raise ValueError()
         except ValueError:
             return Response(
-                {"detail": "duration_hours must be an integer between 1 and 9."},
+                {"detail": "duration_hours must be an integer."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        tz = timezone.get_current_timezone()
-        latest_start_hour = 18 - duration_hours
-        results = []
-
-        for hour in range(9, latest_start_hour + 1):
-            slot_start = timezone.make_aware(
-                datetime.combine(target_date, time(hour, 0)), tz
-            )
-            slot_end = slot_start + timedelta(hours=duration_hours)
-
-            has_conflict = (
-                Booking.objects.filter(
-                    studio=studio,
-                    start_time__lt=slot_end,
-                    end_time__gt=slot_start,
-                )
-                .filter(
-                    models.Q(status=BookingStatus.CONFIRMED)
-                    | models.Q(
-                        status=BookingStatus.PENDING_PAYMENT,
-                        payment_hold_expires_at__gt=timezone.now(),
-                    )
-                )
-                .exists()
-                or BlockedSlot.objects.filter(
-                    studio=studio,
-                    start_time__lt=slot_end,
-                    end_time__gt=slot_start,
-                ).exists()
-            )
-
-            results.append(
+        max_duration = max_booking_duration_hours(studio)
+        if duration_hours < 1 or duration_hours > max_duration:
+            return Response(
                 {
-                    "start_time": f"{hour:02d}:00",
-                    "end_time": f"{hour + duration_hours:02d}:00",
-                    "available": not has_conflict,
-                }
+                    "detail": (
+                        "duration_hours must be between 1 and "
+                        f"{max_duration} for this studio."
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
             )
+
+        slots = selectors.get_studio_availability_slots(
+            studio=studio,
+            date=target_date,
+            duration_hours=duration_hours,
+        )
 
         return Response(
-            {"date": date_str, "duration_hours": duration_hours, "slots": results}
+            {"date": date_str, "duration_hours": duration_hours, "slots": slots}
         )
 
 
@@ -150,17 +126,10 @@ class PublicBookingCreateAPIView(generics.CreateAPIView):
     parameters=[
         OpenApiParameter(
             name=BOOKING_TOKEN_HEADER,
-            description="High-entropy booking access token (preferred).",
-            required=False,
+            description="High-entropy booking access token.",
+            required=True,
             type=OpenApiTypes.STR,
             location=OpenApiParameter.HEADER,
-        ),
-        OpenApiParameter(
-            name="token",
-            description="Deprecated: send the token as X-Booking-Token instead.",
-            required=False,
-            type=OpenApiTypes.STR,
-            location=OpenApiParameter.QUERY,
         ),
     ],
     auth=[],

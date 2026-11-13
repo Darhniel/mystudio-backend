@@ -27,9 +27,26 @@ def test_studio_defaults():
     studio = make_studio()
 
     assert studio.is_active is True
+    assert studio.open_hour == 9
+    assert studio.close_hour == 18
     assert studio.created_at is not None
     assert studio.updated_at is not None
     assert str(studio) == studio.name
+
+
+def test_studio_rejects_a_closing_hour_before_its_opening_hour():
+    studio = Studio(
+        name="Inverted Hours",
+        hourly_rate_kobo=100,
+        capacity=1,
+        open_hour=18,
+        close_hour=9,
+    )
+
+    with pytest.raises(ValidationError) as exc_info:
+        studio.full_clean()
+
+    assert "close_hour" in exc_info.value.message_dict
 
 
 def test_amenities_default_to_an_empty_list():
@@ -259,6 +276,15 @@ def test_images_are_ordered_by_display_order():
     earlier = make_studio_image(studio=studio, display_order=1)
 
     assert list(studio.images.all()) == [earlier, later]
+
+
+def test_images_may_share_a_display_order():
+    """Docs promise ties are broken by created_at/id, so duplicates are valid."""
+    studio = make_studio()
+    first = make_studio_image(studio=studio, display_order=1)
+    second = make_studio_image(studio=studio, display_order=1)
+
+    assert list(studio.images.all()) == [first, second]
 
 
 def test_image_requires_its_core_fields():

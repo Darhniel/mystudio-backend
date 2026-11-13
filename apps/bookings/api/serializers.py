@@ -8,7 +8,7 @@ from drf_spectacular.utils import extend_schema_field
 
 from apps.bookings import services
 from apps.bookings.models import BlockedSlot, Booking, BookingEquipment, BookingStatus
-from apps.bookings.utils import make_aware_datetime
+from apps.bookings.utils import make_aware_datetime, max_booking_duration_hours
 from apps.equipment.models import Equipment
 from apps.studios.models import Studio
 
@@ -53,6 +53,16 @@ class BookingCreateSerializer(serializers.Serializer):
         date = attrs["date"]
         start_time_str = attrs["start_time"]
         duration_hours = attrs["duration_hours"]
+
+        max_duration = max_booking_duration_hours(self.studio)
+        if duration_hours > max_duration:
+            raise serializers.ValidationError(
+                {
+                    "duration_hours": (
+                        f"This studio allows at most {max_duration} hours."
+                    )
+                }
+            )
 
         try:
             hour, minute = map(int, str(start_time_str).split(":"))
@@ -156,6 +166,9 @@ class AdminBookingSerializer(serializers.ModelSerializer):
             "status",
             "payment_hold_expires_at",
             "terms_accepted_at",
+            "cancellation_reason",
+            "cancelled_by",
+            "cancelled_at",
             "created_at",
             "updated_at",
         )

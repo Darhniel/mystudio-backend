@@ -192,7 +192,7 @@ def test_payment_status_success(pending_booking, api_client):
 
     response = api_client.get(
         f"/api/v1/payments/{payment.paystack_reference}/status/",
-        {"booking_access_token": pending_booking.access_token},
+        HTTP_X_BOOKING_TOKEN=pending_booking.access_token,
     )
 
     assert response.status_code == 200
@@ -213,7 +213,7 @@ def test_payment_status_invalid_token(pending_booking, api_client):
 
     response = api_client.get(
         f"/api/v1/payments/{payment.paystack_reference}/status/",
-        {"booking_access_token": "invalid-token"},
+        HTTP_X_BOOKING_TOKEN="invalid-token",
     )
 
     assert response.status_code == 403

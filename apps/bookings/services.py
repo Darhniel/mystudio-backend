@@ -7,7 +7,7 @@ row-level locks to prevent double-booking and overbooking.
 """
 
 import logging
-from datetime import timedelta
+from datetime import datetime, time, timedelta
 from urllib.parse import urlencode
 
 from django.conf import settings
@@ -26,6 +26,10 @@ from apps.bookings.selectors import (
     get_overlapping_blocks,
     get_overlapping_bookings,
 )
+from apps.bookings.utils import (
+    max_booking_duration_hours,
+    studio_operating_hours,
+)
 from apps.equipment.models import Equipment
 from apps.studios.models import Studio
 
@@ -33,10 +37,7 @@ from apps.notifications.services import queue_email_task
 
 logger = logging.getLogger("mystudio.bookings")
 
-STUDIO_OPEN_HOUR = 9
-STUDIO_CLOSE_HOUR = 18
 PENDING_HOLD_MINUTES = 10
-MAX_BOOKING_DURATION_HOURS = 9
 
 
 def _build_payment_url(booking: Booking) -> str:
@@ -52,8 +53,8 @@ def _build_payment_url(booking: Booking) -> str:
     return f"{base_url}{separator}{query}"
 
 
-def _validate_booking_times(start_time, end_time):
-    """Enforce operating hours, whole-hour increments, duration limits, and no past times."""
+def _validate_booking_times(start_time, end_time, *, studio):
+    """Enforce studio hours, whole-hour increments, duration limits, and no past times."""
     now = timezone.now()
     if start_time < now:
         raise ValidationError({"start_time": "Start time cannot be in the past."})
@@ -63,19 +64,28 @@ def _validate_booking_times(start_time, end_time):
     if end_time.minute != 0 or end_time.second != 0 or end_time.microsecond != 0:
         raise ValidationError({"end_time": "End time must be exactly on the hour."})
 
-    if start_time.hour < STUDIO_OPEN_HOUR or start_time.hour >= STUDIO_CLOSE_HOUR:
+    open_hour, close_hour = studio_operating_hours(studio)
+    tz = timezone.get_current_timezone()
+    open_at = timezone.make_aware(
+        datetime.combine(start_time.date(), time(open_hour, 0)), tz
+    )
+    close_at = timezone.make_aware(
+        datetime.combine(start_time.date(), time(close_hour, 0)), tz
+    )
+
+    if start_time < open_at or start_time >= close_at:
         raise ValidationError(
             {
                 "start_time": (
-                    f"Bookings must start between {STUDIO_OPEN_HOUR:02d}:00 "
-                    f"and {STUDIO_CLOSE_HOUR:02d}:00."
+                    f"Bookings must start between {open_hour:02d}:00 "
+                    f"and {close_hour:02d}:00."
                 )
             }
         )
 
-    if end_time.hour > STUDIO_CLOSE_HOUR:
+    if end_time > close_at:
         raise ValidationError(
-            {"end_time": f"Bookings must end at or before {STUDIO_CLOSE_HOUR:02d}:00."}
+            {"end_time": f"Bookings must end at or before {close_hour:02d}:00."}
         )
 
     duration_seconds = (end_time - start_time).total_seconds()
@@ -85,10 +95,11 @@ def _validate_booking_times(start_time, end_time):
         )
 
     duration_hours = int(duration_seconds / 3600)
-    if duration_hours > MAX_BOOKING_DURATION_HOURS:
+    max_duration = max_booking_duration_hours(studio)
+    if duration_hours > max_duration:
         raise ValidationError(
             {
-                "end_time": f"Maximum booking duration is {MAX_BOOKING_DURATION_HOURS} hours."
+                "end_time": f"Maximum booking duration is {max_duration} hours."
             }
         )
 
@@ -122,7 +133,7 @@ def create_booking(
 
     If any step fails, the entire transaction rolls back.
     """
-    _validate_booking_times(start_time, end_time)
+    _validate_booking_times(start_time, end_time, studio=studio)
     duration_hours = int((end_time - start_time).total_seconds() / 3600)
 
     equipment_ids = [str(item["id"]) for item in equipment_items]
@@ -132,6 +143,10 @@ def create_booking(
         locked_studio = Studio.objects.select_for_update().get(id=studio.id)
         if not locked_studio.is_active:
             raise ValidationError({"studio": "This studio is no longer active."})
+
+        # Re-check against the locked row: operating hours may have changed
+        # between the earlier validation and this transaction.
+        _validate_booking_times(start_time, end_time, studio=locked_studio)
 
         # STEP 2: Lock all requested equipment rows in consistent order (by ID).
         # Consistent ordering prevents deadlocks when multiple transactions try to
@@ -381,6 +396,49 @@ def expire_pending_bookings_batch(batch_size: int = 100) -> int:
 def expire_pending_bookings(batch_size: int = 100) -> int:
     """Deprecated alias kept for existing callers; use the batch function."""
     return expire_pending_bookings_batch(batch_size)
+
+
+def complete_past_bookings_batch(batch_size: int = 100) -> int:
+    """Mark confirmed bookings whose session has ended as completed.
+
+    ``CONFIRMED`` means paid and still upcoming/active. Once ``end_time`` has
+    passed the booking is historical, so every reporting query can treat
+    ``COMPLETED`` as a final state. The sweep is idempotent and safe to run on a
+    schedule alongside the expiry sweep.
+    """
+    if batch_size < 1:
+        raise ValueError("batch_size must be at least 1")
+
+    now = timezone.now()
+    total_completed = 0
+
+    while True:
+        booking_ids = list(
+            Booking.objects.filter(
+                status=BookingStatus.CONFIRMED,
+                end_time__lte=now,
+            )
+            .order_by("end_time", "id")
+            .values_list("id", flat=True)[:batch_size]
+        )
+        if not booking_ids:
+            break
+
+        updated = Booking.objects.filter(
+            id__in=booking_ids,
+            status=BookingStatus.CONFIRMED,
+            end_time__lte=now,
+        ).update(status=BookingStatus.COMPLETED, updated_at=now)
+        total_completed += updated
+
+        # A concurrent sweep may have claimed the rows; stop rather than spin.
+        if updated == 0 or len(booking_ids) < batch_size:
+            break
+
+    if total_completed:
+        logger.info("Completed %s past bookings.", total_completed)
+
+    return total_completed
 
 
 def _queue_cancelled_email(

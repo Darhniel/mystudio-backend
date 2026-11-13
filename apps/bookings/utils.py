@@ -34,6 +34,25 @@ BOOKING_REFERENCE_MAX_LENGTH = 20
 #: Bounded retry count for concurrent inserts that pick the same reference.
 REFERENCE_GENERATION_ATTEMPTS = 5
 
+#: Absolute ceiling on a single booking, independent of studio hours.
+MAX_BOOKING_DURATION_HOURS = 9
+
+
+def studio_operating_hours(studio) -> tuple[int, int]:
+    """Return a studio's ``(open_hour, close_hour)`` as integers."""
+    return int(studio.open_hour), int(studio.close_hour)
+
+
+def max_booking_duration_hours(studio) -> int:
+    """Return the longest bookable window for ``studio``.
+
+    A studio may be open for fewer hours than the platform-wide ceiling, so the
+    effective maximum is the smaller of the two. Returning a positive value is
+    guaranteed by the ``studio_close_after_open`` database constraint.
+    """
+    open_hour, close_hour = studio_operating_hours(studio)
+    return min(MAX_BOOKING_DURATION_HOURS, close_hour - open_hour)
+
 
 def generate_booking_reference() -> str:
     """Return a fresh, unguessable booking reference.

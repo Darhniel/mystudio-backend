@@ -11,7 +11,10 @@ from django.core.exceptions import ValidationError
 from django.utils import timezone
 
 from apps.bookings.models import BlockedSlot, Booking, BookingStatus
-from apps.bookings.selectors import get_studio_availability
+from apps.bookings.selectors import (
+    get_studio_availability,
+    get_studio_availability_slots,
+)
 from apps.bookings.services import create_booking, create_blocked_slot
 from apps.bookings.utils import make_aware_datetime
 
@@ -506,3 +509,77 @@ def test_availability_for_ten_hour_duration_returns_empty(studio, tomorrow):
     available = get_studio_availability(studio=studio, date=tomorrow, duration_hours=10)
 
     assert available == []
+
+
+# ---------------------------------------------------------------------------
+# Per-studio operating hours
+# ---------------------------------------------------------------------------
+def test_availability_uses_the_studio_hours(studio, tomorrow):
+    studio.open_hour = 10
+    studio.close_hour = 16
+    studio.save(update_fields=["open_hour", "close_hour", "updated_at"])
+
+    available = get_studio_availability(studio=studio, date=tomorrow, duration_hours=1)
+
+    assert "09:00" not in available
+    assert available[0] == "10:00"
+    assert available[-1] == "15:00"
+    assert "16:00" not in available
+
+
+def test_slot_selector_marks_occupied_slots_unavailable(studio, tomorrow):
+    start_block = make_aware_datetime(tomorrow, 11)
+    end_block = make_aware_datetime(tomorrow, 12)
+    create_blocked_slot(
+        studio=studio,
+        start_time=start_block,
+        end_time=end_block,
+        reason="Maintenance",
+    )
+
+    slots = get_studio_availability_slots(studio=studio, date=tomorrow, duration_hours=1)
+    by_start = {slot["start_time"]: slot for slot in slots}
+
+    assert by_start["11:00"]["available"] is False
+    assert by_start["11:00"]["end_time"] == "12:00"
+    assert by_start["12:00"]["available"] is True
+
+
+def test_booking_outside_a_studios_custom_hours_is_rejected(studio, tomorrow):
+    studio.open_hour = 10
+    studio.close_hour = 16
+    studio.save(update_fields=["open_hour", "close_hour", "updated_at"])
+
+    for start_hour, end_hour in ((9, 11), (15, 17)):
+        with pytest.raises(ValidationError):
+            create_booking(
+                studio=studio,
+                start_time=make_aware_datetime(tomorrow, start_hour),
+                end_time=make_aware_datetime(tomorrow, end_hour),
+                equipment_items=[],
+                customer_full_name="Test User",
+                customer_email="test@example.com",
+                customer_phone="+2348012345678",
+                terms_accepted_at=timezone.now(),
+            )
+
+
+def test_duration_cannot_exceed_a_studios_custom_window(studio, tomorrow):
+    studio.open_hour = 10
+    studio.close_hour = 14
+    studio.save(update_fields=["open_hour", "close_hour", "updated_at"])
+
+    with pytest.raises(ValidationError) as exc_info:
+        create_booking(
+            studio=studio,
+            start_time=make_aware_datetime(tomorrow, 10),
+            end_time=make_aware_datetime(tomorrow, 15),
+            equipment_items=[],
+            customer_full_name="Test User",
+            customer_email="test@example.com",
+            customer_phone="+2348012345678",
+            terms_accepted_at=timezone.now(),
+        )
+
+    assert "end_time" in exc_info.value.message_dict
+
