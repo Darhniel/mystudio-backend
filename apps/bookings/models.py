@@ -138,6 +138,24 @@ class Booking(UUIDTimeStampedModel):
         related_name="bookings_created",
         help_text="Administrator who created the booking, if booked on behalf of a guest.",
     )
+    cancellation_reason = models.TextField(
+        blank=True,
+        default="",
+        help_text="Reason supplied by the administrator who cancelled the booking.",
+    )
+    cancelled_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="bookings_cancelled",
+        help_text="Administrator who cancelled the booking.",
+    )
+    cancelled_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        help_text="When the booking was cancelled.",
+    )
 
     class Meta:
         ordering = ("-created_at",)

@@ -136,6 +136,9 @@ def test_public_booking_create_success(studio, equipment, tomorrow, api_client):
     assert response.data["currency"] == "NGN"
     assert response.data["payment_required"] is True
     assert "expires_at" in response.data
+    # The guest has no account: the token is the only way to pay or look the
+    # booking up again, so it must be returned exactly once at creation.
+    assert response.data["access_token"]
 
 
 def test_public_booking_create_validation_errors(studio, tomorrow, api_client):

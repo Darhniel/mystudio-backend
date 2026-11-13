@@ -20,7 +20,11 @@ from apps.bookings.selectors import (
     get_booked_equipment_quantities,
     get_studio_availability,
 )
-from apps.bookings.services import create_booking, expire_pending_bookings
+from apps.bookings.services import (
+    create_booking,
+    expire_pending_bookings,
+    expire_pending_bookings_batch,
+)
 from apps.bookings.utils import make_aware_datetime
 from apps.equipment.models import Equipment
 from apps.studios.models import Studio
@@ -443,5 +447,39 @@ def test_booking_expiring_one_second_in_future_is_not_expired(
 
     assert count == 0
 
+    booking.refresh_from_db()
+    assert booking.status == BookingStatus.PENDING_PAYMENT
+
+
+def test_sweep_skips_rows_that_raise_without_looping(expiration_studio, tomorrow, monkeypatch):
+    """A booking that fails to expire is attempted once, not forever."""
+    start = make_aware_datetime(tomorrow, 10)
+    end = make_aware_datetime(tomorrow, 12)
+
+    booking = create_booking(
+        studio=expiration_studio,
+        start_time=start,
+        end_time=end,
+        equipment_items=[],
+        customer_full_name="Test User",
+        customer_email="test@example.com",
+        customer_phone="+2348012345678",
+        terms_accepted_at=timezone.now(),
+    )
+    booking.payment_hold_expires_at = timezone.now() - timedelta(minutes=1)
+    booking.save(update_fields=["payment_hold_expires_at", "updated_at"])
+
+    calls = []
+
+    def always_fails(booking_id, now):
+        calls.append(booking_id)
+        raise RuntimeError("simulated database failure")
+
+    monkeypatch.setattr("apps.bookings.services._expire_booking", always_fails)
+
+    count = expire_pending_bookings_batch()
+
+    assert count == 0
+    assert calls == [booking.id]
     booking.refresh_from_db()
     assert booking.status == BookingStatus.PENDING_PAYMENT

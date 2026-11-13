@@ -8,7 +8,9 @@ row-level locks to prevent double-booking and overbooking.
 
 import logging
 from datetime import timedelta
+from urllib.parse import urlencode
 
+from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.utils import timezone
@@ -28,7 +30,6 @@ from apps.equipment.models import Equipment
 from apps.studios.models import Studio
 
 from apps.notifications.services import queue_email_task
-from config import settings
 
 logger = logging.getLogger("mystudio.bookings")
 
@@ -36,6 +37,19 @@ STUDIO_OPEN_HOUR = 9
 STUDIO_CLOSE_HOUR = 18
 PENDING_HOLD_MINUTES = 10
 MAX_BOOKING_DURATION_HOURS = 9
+
+
+def _build_payment_url(booking: Booking) -> str:
+    """Return the frontend payment URL for a freshly created booking.
+
+    The guest has no account, so the link must carry everything needed to
+    resume the checkout: the public reference and the high-entropy access
+    token. Without the token the payment endpoints reject the request.
+    """
+    base_url = getattr(settings, "PAYSTACK_CALLBACK_URL", "") or ""
+    separator = "&" if "?" in base_url else "?"
+    query = urlencode({"ref": booking.reference, "token": booking.access_token})
+    return f"{base_url}{separator}{query}"
 
 
 def _validate_booking_times(start_time, end_time):
@@ -247,134 +261,250 @@ def create_booking(
                     "start_time": booking.start_time.strftime("%Y-%m-%d %H:%M"),
                     "end_time": booking.end_time.strftime("%Y-%m-%d %H:%M"),
                     "total_amount_naira": f"{booking.total_amount_kobo / 100:,.2f}",
-                    "payment_url": f"{getattr(settings, 'PAYSTACK_CALLBACK_URL', '')}?ref={booking.reference}",
+                    "payment_url": _build_payment_url(booking),
                 },
             )
         )
         return booking
 
 
+def _queue_expired_email(*, reference: str, customer_name: str, email: str) -> None:
+    queue_email_task(
+        event_idempotency_key=f"expired_{reference}",
+        recipient_email=email,
+        notification_type="booking_expired",
+        booking_reference=reference,
+        template_name="expired",
+        context={
+            "subject": f"Booking Expired: {reference}",
+            "customer_name": customer_name,
+            "booking_reference": reference,
+        },
+    )
+
+
+def _expire_booking(booking_id, now) -> bool:
+    """Expire a single booking if it is still an overdue hold.
+
+    Returns ``True`` only when this call actually changed the status, so the
+    batch sweep can tell progress from a lost race.
+    """
+    with transaction.atomic():
+        locked_booking = (
+            Booking.objects.select_for_update().filter(id=booking_id).first()
+        )
+        if (
+            locked_booking is None
+            or locked_booking.status != BookingStatus.PENDING_PAYMENT
+            or locked_booking.payment_hold_expires_at is None
+            or locked_booking.payment_hold_expires_at > now
+        ):
+            return False
+
+        locked_booking.status = BookingStatus.EXPIRED
+        locked_booking.save(update_fields=["status", "updated_at"])
+
+        reference = locked_booking.reference
+        customer_name = locked_booking.customer_full_name
+        customer_email = locked_booking.customer_email
+
+        transaction.on_commit(
+            lambda: _queue_expired_email(
+                reference=reference,
+                customer_name=customer_name,
+                email=customer_email,
+            )
+        )
+
+    return True
+
+
 def expire_pending_bookings_batch(batch_size: int = 100) -> int:
     """Expire pending bookings past their payment hold expiry time.
 
-    This function is designed to be called by a scheduled task (cron, Celery beat,
-    or a management command). It processes bookings in batches to avoid long-running
-    transactions and memory issues.
-
-    Returns the total number of bookings expired.
+    Designed to be called by a scheduled task (cron, Celery beat, or the
+    ``expire_pending_bookings`` management command) and safe to run repeatedly.
 
     Safety guarantees:
     - Only expires PENDING_PAYMENT bookings past their expiry time.
     - Never touches CONFIRMED, COMPLETED, or CANCELLED bookings.
-    - Safe to run repeatedly (idempotent).
-    - Uses transactions to ensure atomicity.
+    - A booking that raises while expiring is skipped for the remainder of the
+      run, so a single bad row can never spin the sweep forever.
     """
+    if batch_size < 1:
+        raise ValueError("batch_size must be at least 1")
+
     now = timezone.now()
     total_expired = 0
+    unprocessable_ids = []
 
     while True:
-        # Fetch a batch of expired bookings
-        expired_batch = list(
-            Booking.objects.filter(
-                status=BookingStatus.PENDING_PAYMENT,
-                payment_hold_expires_at__lte=now,
-            )[:batch_size]
+        pending = Booking.objects.filter(
+            status=BookingStatus.PENDING_PAYMENT,
+            payment_hold_expires_at__lte=now,
         )
+        if unprocessable_ids:
+            pending = pending.exclude(id__in=unprocessable_ids)
 
-        if not expired_batch:
+        batch = list(pending.order_by("payment_hold_expires_at", "id")[:batch_size])
+        if not batch:
             break
 
-        # Process each booking in a transaction
-        for booking in expired_batch:
+        progressed = False
+        for booking in batch:
             try:
-                with transaction.atomic():
-                    # Re-fetch with lock to prevent race conditions
-                    locked_booking = (
-                        Booking.objects.select_for_update()
-                        .filter(id=booking.id)
-                        .first()
-                    )
-
-                    if (
-                        locked_booking
-                        and locked_booking.status == BookingStatus.PENDING_PAYMENT
-                        and locked_booking.payment_hold_expires_at <= now
-                    ):
-                        locked_booking.status = BookingStatus.EXPIRED
-                        locked_booking.save(update_fields=["status", "updated_at"])
-                        total_expired += 1
-
-                        b_ref = locked_booking.reference
-                        c_name = locked_booking.customer_full_name
-                        c_email = locked_booking.customer_email
-
-                        # Queue expiration email
-                        transaction.on_commit(
-                            lambda ref=b_ref, name=c_name, email=c_email: queue_email_task(
-                                event_idempotency_key=f"expired_{ref}_{timezone.now().timestamp()}",
-                                recipient_email=email,
-                                notification_type="expired",
-                                booking_reference=ref,
-                                template_name="expired",
-                                context={
-                                    "subject": f"Booking Expired: {ref}",
-                                    "customer_name": name,
-                                    "booking_reference": ref,
-                                },
-                            )
-                        )
-            except Exception as e:
-                logger.error(
-                    f"Failed to expire booking {booking.reference}: {e}",
-                    exc_info=True,
+                if _expire_booking(booking.id, now):
+                    total_expired += 1
+                    progressed = True
+            except Exception:
+                # Exclude the row for this run. Without this the same failing
+                # row would be selected again immediately and the loop would
+                # never terminate.
+                unprocessable_ids.append(booking.id)
+                progressed = True
+                logger.exception(
+                    "Failed to expire booking %s; skipping it for this run.",
+                    booking.reference,
                 )
-                # Continue processing other bookings
-                continue
 
-    if total_expired > 0:
-        logger.info(f"Expired {total_expired} pending bookings.")
+        if not progressed:
+            # Every row was claimed by a concurrent worker or is no longer
+            # overdue. Nothing left to do in this run.
+            break
+
+    if total_expired:
+        logger.info("Expired %s pending bookings.", total_expired)
 
     return total_expired
 
 
-# Backward-compatible alias (deprecated)
 def expire_pending_bookings(batch_size: int = 100) -> int:
-    """Deprecated: use expire_pending_bookings_batch() instead."""
+    """Deprecated alias kept for existing callers; use the batch function."""
     return expire_pending_bookings_batch(batch_size)
+
+
+def _queue_cancelled_email(
+    *, reference: str, customer_name: str, email: str, reason: str
+) -> None:
+    queue_email_task(
+        event_idempotency_key=f"cancelled_{reference}",
+        recipient_email=email,
+        notification_type="booking_cancelled",
+        booking_reference=reference,
+        template_name="cancelled",
+        context={
+            "subject": f"Booking Cancelled: {reference}",
+            "customer_name": customer_name,
+            "booking_reference": reference,
+            "cancellation_reason": reason or "Administrative cancellation",
+        },
+    )
+
+
+def _queue_refund_review_email(*, booking: Booking, payment, reason: str) -> None:
+    ops_email = getattr(
+        settings, "MYSTUDIO_OPERATIONS_EMAIL", "operations@mystudio.ng"
+    )
+    queue_email_task(
+        event_idempotency_key=f"admin_refund_{booking.reference}_{payment.pk}",
+        recipient_email=ops_email,
+        notification_type="admin_requires_review",
+        booking_reference=booking.reference,
+        payment_reference=payment.paystack_reference,
+        template_name="requires_review_admin",
+        context={
+            "subject": f"ACTION REQUIRED: Refund Review for {booking.reference}",
+            "booking_reference": booking.reference,
+            "customer_name": booking.customer_full_name,
+            "customer_email": booking.customer_email,
+            "total_amount_naira": f"{payment.amount_kobo / 100:,.2f}",
+            "review_reason": reason,
+        },
+    )
 
 
 def cancel_booking(*, booking: Booking, reason: str = "", cancelled_by=None) -> Booking:
     """Cancel a booking administratively.
 
-    This does not trigger any refund logic. Refunds are handled separately in
-    the payments app (Milestone 4+).
+    The cancellation reason and actor are persisted on the booking (not just
+    logged) and a successful payment is moved to ``REQUIRES_REVIEW`` so the
+    refund cannot be silently forgotten.
+
+    Refunds themselves are executed from the payments app.
     """
-    if booking.status in [BookingStatus.EXPIRED, BookingStatus.CANCELLED]:
-        raise ValidationError(
-            {"status": "This booking is already cancelled or expired."}
+    from apps.payments.models import PaymentStatus
+
+    now = timezone.now()
+
+    with transaction.atomic():
+        locked_booking = (
+            Booking.objects.select_for_update().filter(id=booking.id).first()
+        )
+        if locked_booking is None:
+            raise ValidationError({"booking": "Booking not found."})
+
+        if locked_booking.status in (BookingStatus.EXPIRED, BookingStatus.CANCELLED):
+            raise ValidationError(
+                {"status": "This booking is already cancelled or expired."}
+            )
+        if locked_booking.status == BookingStatus.COMPLETED:
+            raise ValidationError(
+                {"status": "Completed bookings cannot be cancelled."}
+            )
+
+        locked_booking.status = BookingStatus.CANCELLED
+        locked_booking.cancellation_reason = reason
+        locked_booking.cancelled_by = cancelled_by
+        locked_booking.cancelled_at = now
+        locked_booking.save(
+            update_fields=[
+                "status",
+                "cancellation_reason",
+                "cancelled_by",
+                "cancelled_at",
+                "updated_at",
+            ]
         )
 
-    booking.status = BookingStatus.CANCELLED
-    booking.save(update_fields=["status", "updated_at"])
-
-    transaction.on_commit(
-        lambda: queue_email_task(
-            event_idempotency_key=f"cancelled_{booking.reference}_{timezone.now().timestamp()}",
-            recipient_email=booking.customer_email,
-            notification_type="cancelled",
-            booking_reference=booking.reference,
-            template_name="cancelled",
-            context={
-                "subject": f"Booking Cancelled: {booking.reference}",
-                "customer_name": booking.customer_full_name,
-                "booking_reference": booking.reference,
-                "cancellation_reason": reason or "Administrative cancellation",
-            },
+        paid_payment = (
+            locked_booking.payments.select_for_update()
+            .filter(status=PaymentStatus.SUCCESS)
+            .order_by("-created_at")
+            .first()
         )
-    )
+        if paid_payment is not None:
+            paid_payment.status = PaymentStatus.REQUIRES_REVIEW
+            paid_payment.review_reason = (
+                "Booking cancelled after payment; refund required."
+            )
+            paid_payment.save(
+                update_fields=["status", "review_reason", "updated_at"]
+            )
 
-    logger.info(f"Booking {booking.reference} cancelled. Reason: {reason}")
-    return booking
+        reference = locked_booking.reference
+        customer_name = locked_booking.customer_full_name
+        customer_email = locked_booking.customer_email
+
+        transaction.on_commit(
+            lambda: _queue_cancelled_email(
+                reference=reference,
+                customer_name=customer_name,
+                email=customer_email,
+                reason=reason,
+            )
+        )
+
+        if paid_payment is not None:
+            transaction.on_commit(
+                lambda: _queue_refund_review_email(
+                    booking=locked_booking,
+                    payment=paid_payment,
+                    reason=paid_payment.review_reason,
+                )
+            )
+
+    logger.info("Booking %s cancelled. Reason: %s", reference, reason)
+    return locked_booking
 
 
 def create_blocked_slot(
@@ -421,85 +551,3 @@ def create_blocked_slot(
             reason=reason,
             created_by=created_by,
         )
-
-
-def expire_pending_bookings(batch_size: int = 100) -> int:
-    """Expire pending bookings past their payment hold expiry time.
-
-    This function is designed to be called by a scheduled task (cron, Celery beat,
-    or a management command). It processes bookings in batches to avoid long-running
-    transactions and memory issues.
-
-    Returns the total number of bookings expired.
-
-    Safety guarantees:
-    - Only expires PENDING_PAYMENT bookings past their expiry time.
-    - Never touches CONFIRMED, COMPLETED, or CANCELLED bookings.
-    - Safe to run repeatedly (idempotent).
-    - Uses transactions to ensure atomicity.
-    """
-    now = timezone.now()
-    total_expired = 0
-
-    while True:
-        # Fetch a batch of expired bookings
-        expired_batch = list(
-            Booking.objects.filter(
-                status=BookingStatus.PENDING_PAYMENT,
-                payment_hold_expires_at__lte=now,
-            )[:batch_size]
-        )
-
-        if not expired_batch:
-            break
-
-        # Process each booking in a transaction
-        for booking in expired_batch:
-            try:
-                with transaction.atomic():
-                    # Re-fetch with lock to prevent race conditions
-                    locked_booking = (
-                        Booking.objects.select_for_update()
-                        .filter(id=booking.id)
-                        .first()
-                    )
-
-                    if (
-                        locked_booking
-                        and locked_booking.status == BookingStatus.PENDING_PAYMENT
-                        and locked_booking.payment_hold_expires_at <= now
-                    ):
-                        locked_booking.status = BookingStatus.EXPIRED
-                        locked_booking.save(update_fields=["status", "updated_at"])
-                        total_expired += 1
-
-                        b_ref = locked_booking.reference
-                        c_name = locked_booking.customer_full_name
-                        c_email = locked_booking.customer_email
-
-                        transaction.on_commit(
-                            lambda ref=b_ref, name=c_name, email=c_email: queue_email_task(
-                                event_idempotency_key=f"expired_{ref}_{timezone.now().timestamp()}",
-                                recipient_email=email,
-                                notification_type="expired",
-                                booking_reference=ref,
-                                template_name="expired",
-                                context={
-                                    "subject": f"Booking Expired: {ref}",
-                                    "customer_name": name,
-                                    "booking_reference": ref,
-                                },
-                            )
-                        )
-            except Exception as e:
-                logger.error(
-                    f"Failed to expire booking {booking.reference}: {e}",
-                    exc_info=True,
-                )
-                # Continue processing other bookings
-                continue
-
-    if total_expired > 0:
-        logger.info(f"Expired {total_expired} pending bookings.")
-
-    return total_expired

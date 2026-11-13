@@ -16,7 +16,7 @@ from apps.notifications.models import EmailOutbox, EmailOutboxStatus
 from apps.studios.models import Studio
 from apps.equipment.models import Equipment
 
-pytestmark = pytest.mark.django_db
+pytestmark = pytest.mark.django_db(transaction=True)
 
 
 @pytest.fixture
@@ -58,6 +58,9 @@ def test_booking_creation_queues_awaiting_payment_email(studio, equipment, tomor
     email = EmailOutbox.objects.get(notification_type="awaiting_payment")
     assert email.recipient_email == "test@example.com"
     assert booking.reference in email.subject
+    # The link must carry the guest token, otherwise checkout cannot start.
+    assert f"token={booking.access_token}" in email.text_content
+    assert f"ref={booking.reference}" in email.text_content
 
 
 # ---------------------------------------------------------------------------
@@ -197,7 +200,7 @@ def test_admin_cancellation_queues_cancelled_email(studio, equipment, tomorrow):
 # ---------------------------------------------------------------------------
 # 7. Transaction & Delivery Safety
 # ---------------------------------------------------------------------------
-@patch("apps.notifications.services.resend.Emails.send")
+@patch("apps.notifications.services.send_email")
 def test_email_provider_failure_does_not_undo_booking(mock_send, studio, equipment, tomorrow):
     """If Resend fails, the booking must remain CONFIRMED."""
     booking = create_test_booking(studio, equipment, tomorrow)

@@ -278,3 +278,69 @@ def test_create_blocked_slot_rejects_overlap_with_block(studio, future_slot):
             reason="Second block",
         )
     assert "start_time" in exc_info.value.message_dict
+
+
+# ---------------------------------------------------------------------------
+# Cancellation integrity
+# ---------------------------------------------------------------------------
+def _pending_booking(studio, future_slot):
+    start, end = future_slot
+    return create_booking(
+        studio=studio,
+        start_time=start,
+        end_time=end,
+        equipment_items=[],
+        customer_full_name="Test",
+        customer_email="test@example.com",
+        customer_phone="123",
+        terms_accepted_at=timezone.now(),
+    )
+
+
+def test_cancel_booking_persists_reason_actor_and_timestamp(
+    studio, future_slot, admin_user
+):
+    booking = _pending_booking(studio, future_slot)
+
+    cancel_booking(
+        booking=booking, reason="Studio maintenance", cancelled_by=admin_user
+    )
+
+    booking.refresh_from_db()
+    assert booking.status == BookingStatus.CANCELLED
+    assert booking.cancellation_reason == "Studio maintenance"
+    assert booking.cancelled_by == admin_user
+    assert booking.cancelled_at is not None
+
+
+def test_cancel_completed_booking_is_rejected(studio, future_slot):
+    booking = _pending_booking(studio, future_slot)
+    booking.status = BookingStatus.COMPLETED
+    booking.save(update_fields=["status", "updated_at"])
+
+    with pytest.raises(ValidationError) as exc_info:
+        cancel_booking(booking=booking, reason="Too late")
+
+    assert "status" in exc_info.value.message_dict
+    booking.refresh_from_db()
+    assert booking.status == BookingStatus.COMPLETED
+
+
+def test_cancel_paid_booking_flags_payment_for_refund_review(studio, future_slot):
+    from apps.payments.models import Payment, PaymentStatus
+
+    booking = _pending_booking(studio, future_slot)
+    payment = Payment.objects.create(
+        booking=booking,
+        paystack_reference="PY-REFUND-TEST",
+        amount_kobo=booking.total_amount_kobo,
+        currency="NGN",
+        status=PaymentStatus.SUCCESS,
+        paid_at=timezone.now(),
+    )
+
+    cancel_booking(booking=booking, reason="Customer request")
+
+    payment.refresh_from_db()
+    assert payment.status == PaymentStatus.REQUIRES_REVIEW
+    assert "refund" in payment.review_reason.lower()

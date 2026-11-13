@@ -7,8 +7,7 @@ credential leakage.
 
 import logging
 
-from django.contrib.sites import requests
-
+import requests
 from django.conf import settings
 
 logger = logging.getLogger("mystudio.payments")

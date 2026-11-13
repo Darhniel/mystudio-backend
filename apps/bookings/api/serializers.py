@@ -114,6 +114,14 @@ class BookingCreateSerializer(serializers.Serializer):
 
 class BookingResponseSerializer(serializers.Serializer):
     booking_reference = serializers.CharField(source="reference")
+    access_token = serializers.CharField(
+        read_only=True,
+        help_text=(
+            "High-entropy guest token. Store it client-side and send it as the "
+            "X-Booking-Token header (or booking_access_token in request bodies) "
+            "for retrieval and payment."
+        ),
+    )
     status = serializers.CharField()
     expires_at = serializers.DateTimeField(source="payment_hold_expires_at")
     duration_hours = serializers.IntegerField()
