@@ -37,10 +37,10 @@ Rules of thumb:
 | `accounts` | built | Custom `User`, roles, JWT auth, profile and password services, admin integration. |
 | `studios` | models + images | `Studio` and `StudioImage`: kobo hourly rate, capacity, JSON amenities, Cloudinary image uploads, deactivation. |
 | `equipment` | models + images | Global `Equipment` catalogue: kobo fixed booking price, shared stock, Cloudinary image upload/replace, deactivation. |
-| `bookings` | scaffolded | Booking lifecycle, availability resolution, quotes, cancellations. |
-| `payments` | scaffolded | Paystack adapter, payment ledger, webhooks, refunds. |
+| `bookings` | built | Booking lifecycle, availability, price snapshots, payment holds, expiry sweep, cancellations. |
+| `payments` | built | Paystack adapter, payment ledger, webhooks, review queue, refunds, reconciliation. |
 | `dashboard` | scaffolded | Admin analytics endpoints over other apps' data. |
-| `notifications` | later | Transactional email/SMS and delivery logging. |
+| `notifications` | built | Transactional email outbox, Resend adapter, retry/backoff, dead-lettering. |
 
 Dependency direction: business apps may import from `common`; `common` never
 imports a business app. Cross-app effects go through services, not direct model

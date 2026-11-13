@@ -76,6 +76,30 @@ if not CLOUDINARY_API_KEY:  # noqa: F405
 if not CLOUDINARY_API_SECRET:  # noqa: F405
     raise ImproperlyConfigured("CLOUDINARY_API_SECRET must be set in production.")
 
+# Payments and transactional email are mandatory. A placeholder here would
+# quietly send live checkout traffic to a test account or drop every receipt.
+if (
+    not PAYSTACK_SECRET_KEY.startswith("sk_")  # noqa: F405
+    or PAYSTACK_SECRET_KEY == "sk_test_placeholder"  # noqa: F405
+):
+    raise ImproperlyConfigured(
+        "PAYSTACK_SECRET_KEY must be a real Paystack secret key in production."
+    )
+if (
+    not PAYSTACK_WEBHOOK_SECRET.startswith("sk_")  # noqa: F405
+    or PAYSTACK_WEBHOOK_SECRET == "sk_test_placeholder"  # noqa: F405
+):
+    raise ImproperlyConfigured(
+        "PAYSTACK_WEBHOOK_SECRET must be a real Paystack secret key in production."
+    )
+if (
+    not RESEND_API_KEY.startswith("re_")  # noqa: F405
+    or RESEND_API_KEY == "re_test_placeholder"  # noqa: F405
+):
+    raise ImproperlyConfigured(
+        "RESEND_API_KEY must be a real Resend API key in production."
+    )
+
 # In production the frontend origin must be configured explicitly.
 CORS_ALLOW_ALL_ORIGINS = False
 CORS_ALLOWED_ORIGINS = env.list("CORS_ALLOWED_ORIGINS", default=[])

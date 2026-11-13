@@ -157,10 +157,10 @@ def test_process_email_outbox_permanent_failure_no_retry(mock_send, booking):
 
     assert count == 0
     email = EmailOutbox.objects.get(event_idempotency_key="perm-fail-key")
-    assert email.status == EmailOutboxStatus.FAILED
+    assert email.status == EmailOutboxStatus.DEAD
     assert "Permanent failure" in email.error_message
 
-    # Manually increment attempts to max to verify it's skipped
+    # Dead letters are never retried, even if their attempt count is bumped.
     email.attempt_count = 5
     email.save()
 
@@ -191,3 +191,108 @@ def test_concurrent_processing_protection(mock_send, booking):
 
     assert count1 == 1
     assert count2 == 0  # Second worker finds nothing to process
+
+
+# ---------------------------------------------------------------------------
+# Worker resilience
+# ---------------------------------------------------------------------------
+def _queued_email(booking, key="worker-key"):
+    queue_email_task(
+        event_idempotency_key=key,
+        recipient_email=booking.customer_email,
+        notification_type="test",
+        template_name="awaiting_payment",
+        context={
+            "subject": "Test",
+            "customer_name": "Test",
+            "booking_reference": booking.reference,
+        },
+    )
+    return EmailOutbox.objects.get(event_idempotency_key=key)
+
+
+@patch("apps.notifications.resend_client.resend.Emails.send")
+def test_stuck_processing_email_is_recovered(mock_send, booking):
+    """A worker that died mid-send must not strand the email forever."""
+    mock_send.return_value = {"id": "email_recovered"}
+    email = _queued_email(booking, key="stuck-key")
+    email.status = EmailOutboxStatus.PROCESSING
+    email.attempt_count = 1
+    email.last_attempt_at = timezone.now() - timedelta(hours=1)
+    email.save()
+
+    count = process_email_outbox_batch(batch_size=10)
+
+    assert count == 1
+    email.refresh_from_db()
+    assert email.status == EmailOutboxStatus.SENT
+
+
+@patch("apps.notifications.resend_client.resend.Emails.send")
+def test_temporary_failure_is_scheduled_for_later(mock_send, booking):
+    mock_send.side_effect = Exception("500 Internal Server Error")
+    email = _queued_email(booking, key="backoff-key")
+
+    assert process_email_outbox_batch(batch_size=10) == 0
+    email.refresh_from_db()
+    assert email.status == EmailOutboxStatus.FAILED
+    assert email.next_attempt_at is not None
+    assert email.next_attempt_at > timezone.now()
+
+    # A second immediate run must not hammer the provider.
+    assert process_email_outbox_batch(batch_size=10) == 0
+    email.refresh_from_db()
+    assert email.attempt_count == 1
+
+
+@patch("apps.notifications.resend_client.resend.Emails.send")
+def test_email_is_dead_lettered_after_max_attempts(mock_send, booking):
+    from apps.notifications.services import MAX_RETRIES
+
+    mock_send.side_effect = Exception("500 Internal Server Error")
+    email = _queued_email(booking, key="dead-key")
+    email.attempt_count = MAX_RETRIES - 1
+    email.save()
+
+    assert process_email_outbox_batch(batch_size=10) == 0
+
+    email.refresh_from_db()
+    assert email.status == EmailOutboxStatus.DEAD
+    assert email.attempt_count == MAX_RETRIES
+
+
+@patch("apps.notifications.services.render_to_string")
+def test_queue_failure_never_breaks_the_caller(mock_render, booking):
+    """Booking/payment code must survive a queueing failure after commit."""
+    mock_render.side_effect = RuntimeError("template exploded")
+
+    queue_email_task(
+        event_idempotency_key="broken-template",
+        recipient_email=booking.customer_email,
+        notification_type="test",
+        template_name="awaiting_payment",
+        context={"subject": "Test"},
+    )
+
+    assert EmailOutbox.objects.filter(event_idempotency_key="broken-template").count() == 0
+
+
+def test_purge_email_outbox_removes_old_delivered_and_dead_rows(booking):
+    from django.core.management import call_command
+
+    sent = _queued_email(booking, key="purge-sent")
+    dead = _queued_email(booking, key="purge-dead")
+    fresh = _queued_email(booking, key="purge-fresh")
+
+    sent.status = EmailOutboxStatus.SENT
+    sent.save()
+    dead.status = EmailOutboxStatus.DEAD
+    dead.save()
+
+    old = timezone.now() - timedelta(days=40)
+    EmailOutbox.objects.filter(pk__in=[sent.pk, dead.pk]).update(updated_at=old)
+
+    call_command("purge_email_outbox", "--days=30")
+
+    assert not EmailOutbox.objects.filter(pk__in=[sent.pk, dead.pk]).exists()
+    assert EmailOutbox.objects.filter(pk=fresh.pk).exists()

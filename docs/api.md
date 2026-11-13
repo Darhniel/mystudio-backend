@@ -529,6 +529,147 @@ then deletes the previous Cloudinary asset.
 credentials are required in production; development without them returns
 `503` from upload/delete endpoints.
 
+## Bookings
+
+Public booking routes disable authentication entirely: an invalid Bearer token
+is ignored, and the guest proves ownership with the booking's access token.
+
+### `GET /api/v1/bookings/studios/{slug}/availability/` — public
+
+Query: `date=YYYY-MM-DD` (required) and `duration_hours=1..9` (default `1`).
+
+```json
+{
+  "date": "2026-11-14",
+  "duration_hours": 2,
+  "slots": [
+    {"start_time": "09:00", "end_time": "11:00", "available": true},
+    {"start_time": "10:00", "end_time": "12:00", "available": false}
+  ]
+}
+```
+
+A slot is unavailable when a confirmed booking, an unexpired pending hold, or a
+blocked slot overlaps it. Operating hours are fixed at 09:00–18:00 in the
+current timezone.
+
+### `POST /api/v1/bookings/` — public
+
+```json
+{
+  "studio_id": "3f1c5f5e-6d1b-4b9a-9d0e-4b7a2f5c8e11",
+  "date": "2026-11-14",
+  "start_time": "10:00",
+  "duration_hours": 2,
+  "customer": {
+    "full_name": "Ada Obi",
+    "email": "ada@example.com",
+    "phone": "08012345678"
+  },
+  "equipment": [{"equipment_id": "...", "quantity": 1}],
+  "terms_accepted": true
+}
+```
+
+**201 Created**:
+
+```json
+{
+  "booking_reference": "MS-8F2K1Q",
+  "access_token": "eH3...",
+  "status": "pending_payment",
+  "expires_at": "2026-11-13T18:45:00Z",
+  "duration_hours": 2,
+  "studio_amount_kobo": 500000,
+  "equipment_amount_kobo": 100000,
+  "total_amount_kobo": 600000,
+  "currency": "NGN",
+  "payment_required": true
+}
+```
+
+`access_token` is returned only to the creator; store it client-side. The hold
+lasts ten minutes. Prices are always read from the database, never from the
+request. Creation is rate limited per IP (`BOOKING_CREATE_THROTTLE`).
+
+### `GET /api/v1/bookings/{reference}/` — guest token
+
+Send `X-Booking-Token: <access_token>`. The legacy `?token=` query parameter
+still works but is deprecated. Missing or wrong tokens return `403`.
+
+### Administrative bookings
+
+| Method | Path | Roles |
+|---|---|---|
+| GET | `/api/v1/bookings/admin/` | owner, manager, staff |
+| GET | `/api/v1/bookings/admin/{id}/` | owner, manager, staff |
+| POST | `/api/v1/bookings/admin/{id}/cancel/` | owner, manager |
+| GET/POST | `/api/v1/bookings/admin/blocked-slots/` | owner, manager |
+| DELETE | `/api/v1/bookings/admin/blocked-slots/{id}/` | owner, manager |
+
+Cancellation takes an optional `{"reason": "..."}`. The reason, actor and time
+are persisted. Completed bookings cannot be cancelled, and cancelling a paid
+booking moves its payment to `requires_review` for a refund.
+
+## Payments
+
+Public payment routes also disable authentication. A successful charge whose
+amount or currency does not match the booking is parked in `requires_review`
+rather than marked failed, because the customer may already have been charged.
+
+### `POST /api/v1/payments/initialize/` — guest token
+
+```json
+{
+  "booking_reference": "MS-8F2K1Q",
+  "booking_access_token": "eH3..."
+}
+```
+
+Returns `payment_reference`, `authorization_url`, `access_code`,
+`booking_reference`, `amount_kobo` and `currency`. Repeated calls reuse a valid
+initialized attempt instead of creating duplicate charges.
+
+### `POST /api/v1/payments/verify/` — guest token
+
+```json
+{
+  "reference": "PY-MS-8F2K1Q-1a2b3c4d",
+  "booking_access_token": "eH3..."
+}
+```
+
+Returns `status`, `booking_status` and `payment_reference`. Verification always
+asks Paystack for the authoritative status; frontend claims are ignored.
+Rate limited (`PAYMENT_VERIFY_THROTTLE`).
+
+### `GET /api/v1/payments/{reference}/status/` — guest token
+
+Send `X-Booking-Token`. Returns `payment_reference`, `payment_status`,
+`amount_kobo`, `currency`, `paid_at`, `booking_reference` and `booking_status`.
+
+### `POST /api/v1/payments/webhook/` — Paystack signature
+
+Accepts `Paystack-Signature` (current) or `x-paystack-signature` (legacy).
+Events are fingerprinted for idempotency. Invalid signatures return `401`;
+processing failures return `500` so Paystack retries.
+
+### Administrative payments
+
+| Method | Path | Roles |
+|---|---|---|
+| GET | `/api/v1/payments/admin/` | owner, manager, staff |
+| GET | `/api/v1/payments/admin/{id}/` | owner, manager, staff |
+| POST | `/api/v1/payments/admin/{id}/refund/` | owner, manager |
+
+```json
+{"reason": "Booking cancelled by customer"}
+```
+
+Refunds are only allowed for `success` or `requires_review` payments. The row
+moves to `refund_pending` while Paystack is called, then `refunded` with the
+gateway reference and timestamp.
+
 ## Pagination and filtering
 
 List endpoints use page-number pagination:

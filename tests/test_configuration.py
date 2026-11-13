@@ -101,11 +101,17 @@ def test_production_does_not_load_a_dotenv_file():
 
 
 def test_auth_throttles_and_cache_are_configured():
-    assert set(settings.REST_FRAMEWORK["DEFAULT_THROTTLE_RATES"]) == {
+    rates = settings.REST_FRAMEWORK["DEFAULT_THROTTLE_RATES"]
+    assert {
         "auth-login",
         "auth-refresh",
         "auth-verify",
-    }
+        "availability-read",
+        "booking-read",
+        "booking-create",
+        "payment-initialize",
+        "payment-verify",
+    }.issubset(rates)
     assert settings.CACHES["default"]["BACKEND"]
 
 

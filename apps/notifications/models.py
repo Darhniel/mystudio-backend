@@ -13,6 +13,7 @@ class EmailOutboxStatus(models.TextChoices):
     PROCESSING = "processing", "Processing"
     SENT = "sent", "Sent"
     FAILED = "failed", "Failed"
+    DEAD = "dead", "Dead (no more retries)"
 
 
 class EmailOutbox(models.Model):
@@ -44,6 +45,12 @@ class EmailOutbox(models.Model):
         help_text="Number of delivery attempts made.",
     )
     last_attempt_at = models.DateTimeField(null=True, blank=True)
+    next_attempt_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        db_index=True,
+        help_text="Earliest time the retry sweep may pick this email up again.",
+    )
     sent_at = models.DateTimeField(null=True, blank=True)
     error_message = models.TextField(
         blank=True,

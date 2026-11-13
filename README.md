@@ -5,10 +5,8 @@
 API for **MyStudio**, a studio and equipment rental booking platform with
 online payments through Paystack.
 
-**Milestone 1 (current): project foundation.** The scaffold, environment-specific
-settings, custom user model, JWT authentication, API documentation and test
-suite are in place. Studio, equipment, booking and payment domains arrive in
-later milestones.
+**Current state:** accounts, studios, equipment, bookings, payments and email
+notifications are implemented. The dashboard app is still scaffolding.
 
 Customers book as guests and never receive an account. The custom user model is
 for platform staff only (`owner`, `manager`, `staff`).
@@ -85,8 +83,9 @@ mystudio-backend/
 │   │   └── tests/
 │   ├── studios/                studios, hours, pricing rules
 │   ├── equipment/              catalogue, stock, rates
-│   ├── bookings/               availability, quotes, lifecycle
+│   ├── bookings/               availability, booking lifecycle, expiry, cancellations
 │   ├── payments/               Paystack, refunds, reconciliation
+│   ├── notifications/          transactional email outbox (Resend)
 │   └── dashboard/              administrative reporting
 ├── tests/                      cross-app integration tests
 └── docs/
@@ -95,10 +94,10 @@ mystudio-backend/
     └── database.md
 ```
 
-The six business apps (`accounts`, `studios`, `equipment`, `bookings`,
-`payments`, `dashboard`) share the same internal layout: `models.py`,
-`services.py`, `selectors.py`, `admin.py`, `api/`, `migrations/` and `tests/`.
-`accounts` is fully implemented; the rest are scaffolded for their milestones.
+The business apps share the same internal layout: `models.py`, `services.py`,
+`selectors.py`, `admin.py`, `api/`, `migrations/` and `tests/`. `accounts`,
+`studios`, `equipment`, `bookings`, `payments` and `notifications` are
+implemented; `dashboard` is scaffolding.
 
 ## Local setup
 
@@ -301,6 +300,55 @@ Equipment images can be uploaded or replaced with `multipart/form-data` on
 create/update, or cleared with `"remove_image": true` (rejected on create).
 Full reference: [docs/api.md](docs/api.md#administrative-catalogue).
 
+## Booking and payment endpoints
+
+Customers book as guests and never authenticate. Creating a booking returns a
+booking reference **and** a high-entropy `access_token`. Send that token as the
+`X-Booking-Token` header for later reads and payments. Query-string forms
+(`?token=`, `?booking_access_token=`) are still accepted for old links but are
+deprecated because URLs leak into logs and referrers.
+
+| Method | Path | Auth | Description |
+|---|---|---|---|
+| GET | `/api/v1/bookings/studios/{slug}/availability/` | public | Hourly slots for a date and duration |
+| POST | `/api/v1/bookings/` | public | Create a booking; returns reference + access token and a 10-minute hold |
+| GET | `/api/v1/bookings/{reference}/` | guest token | Booking detail for the guest |
+| POST | `/api/v1/payments/initialize/` | guest token | Start a Paystack transaction for a pending booking |
+| POST | `/api/v1/payments/verify/` | guest token | Verify the charge and confirm the booking |
+| GET | `/api/v1/payments/{reference}/status/` | guest token | Payment and booking status |
+| POST | `/api/v1/payments/webhook/` | signature | Paystack webhook (HMAC-verified, idempotent) |
+| GET | `/api/v1/bookings/admin/` | staff | List bookings |
+| GET | `/api/v1/bookings/admin/{id}/` | staff | Booking detail |
+| POST | `/api/v1/bookings/admin/{id}/cancel/` | owner/manager | Cancel with a persisted reason and actor |
+| GET/POST | `/api/v1/bookings/admin/blocked-slots/` | owner/manager | List/create blocked slots |
+| DELETE | `/api/v1/bookings/admin/blocked-slots/{id}/` | owner/manager | Remove a block |
+| GET | `/api/v1/payments/admin/` | staff | List payments (filter by status/reference) |
+| GET | `/api/v1/payments/admin/{id}/` | staff | Payment detail |
+| POST | `/api/v1/payments/admin/{id}/refund/` | owner/manager | Refund a successful or under-review payment |
+
+A booking is held for ten minutes. Unpaid holds are released by
+`python manage.py expire_pending_bookings`. Payments stranded by a closed
+browser or missed webhook are re-verified with
+`python manage.py reconcile_payments`.
+
+Amount or currency mismatches are never marked failed: the payment moves to
+`requires_review` and operations are emailed, because the customer may already
+have been charged. Refunds go through Paystack and are recorded on the payment.
+
+## Email notifications
+
+Emails use a transactional outbox: business code inserts a row and a worker
+sends it, so a Resend outage never rolls back a booking or payment.
+
+```powershell
+python manage.py process_email_outbox
+python manage.py purge_email_outbox --days=30
+```
+
+Failed sends back off exponentially; permanent failures and rows that exhaust
+five attempts are dead-lettered. Every notification has a stable idempotency key,
+so repeated expiries, webhooks and callbacks do not duplicate mail.
+
 ## Environment variables
 
 See `.env.example` for the full, commented list. Core variables:
@@ -332,7 +380,14 @@ See `.env.example` for the full, commented list. Core variables:
 | `EMAIL_HOST`, `EMAIL_PORT`, `EMAIL_HOST_USER`, `EMAIL_HOST_PASSWORD` | empty | production SMTP |
 | `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET` | empty | **required in production**; studio/equipment image hosting |
 | `IMAGE_UPLOAD_MAX_BYTES` | `5242880` | maximum accepted image size (5 MB) |
-| `PAYSTACK_*`, `RESEND_API_KEY` | placeholders | reserved for later milestones; not used yet |
+| `PAYSTACK_PUBLIC_KEY`, `PAYSTACK_SECRET_KEY`, `PAYSTACK_WEBHOOK_SECRET` | test placeholders | **required in production**; webhook secret falls back to the secret key |
+| `PAYSTACK_CALLBACK_URL` | `http://localhost:3000/payment/callback` | frontend return URL; reference + guest token are appended |
+| `RESEND_API_KEY` | test placeholder | **required in production**; transactional email |
+| `MYSTUDIO_OPERATIONS_EMAIL` | `operations@mystudio.ng` | receives new-booking and review alerts |
+| `EMAIL_OUTBOX_PROCESSING_TIMEOUT_MINUTES` | `15` | recover emails abandoned by a dead worker |
+| `EMAIL_OUTBOX_RETENTION_DAYS` | `30` | purge window for sent/dead outbox rows |
+| `AVAILABILITY_THROTTLE`, `BOOKING_READ_THROTTLE`, `BOOKING_CREATE_THROTTLE` | `120/min`, `60/min`, `10/min` | public booking rate limits per IP |
+| `PAYMENT_INITIALIZE_THROTTLE`, `PAYMENT_VERIFY_THROTTLE` | `10/min`, `20/min` | public payment rate limits per IP |
 
 The `DJANGO_`-prefixed names from earlier milestones
 (`DJANGO_SECRET_KEY`, `DJANGO_DEBUG`, ...) are still accepted as fallbacks.
@@ -408,7 +463,7 @@ $env:TEST_DATABASE_URL = "postgresql://postgres:<password>@aws-0-<region>.pooler
 
 Never point `TEST_DATABASE_URL` at production: the test runner creates and drops
 its own schema. Coverage is collected for `apps/` and `config/` with an 85%
-minimum (see `pytest.ini`); the suite currently runs at roughly 93%.
+minimum (see `pytest.ini`); the suite currently runs at roughly 94%.
 
 ## Conventions
 
@@ -431,9 +486,10 @@ minimum (see `pytest.ini`); the suite currently runs at roughly 93%.
 - Install `requirements.txt`.
 - `python manage.py collectstatic` is required because Whitenoise serves the
   compressed manifest.
-- Production fails fast if `SECRET_KEY`, `DATABASE_URL`, `ALLOWED_HOSTS` or
-  `CORS_ALLOWED_ORIGINS` are missing, and rejects an insecure development key or
-  non-HTTPS `CSRF_TRUSTED_ORIGINS`.
+- Production fails fast if `SECRET_KEY`, `DATABASE_URL`, `ALLOWED_HOSTS`,
+  `CORS_ALLOWED_ORIGINS`, the Cloudinary credentials, the Paystack keys or
+  `RESEND_API_KEY` are missing or still placeholders, and rejects an insecure
+  development key or non-HTTPS `CSRF_TRUSTED_ORIGINS`.
 - Set `CACHE_URL` to a shared cache (Redis) so login throttling applies across
   every worker; the default local-memory cache is per process.
 - API documentation is staff-only unless `API_DOCS_PUBLIC=True`.

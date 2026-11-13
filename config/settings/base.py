@@ -429,6 +429,13 @@ PAYSTACK_ENVIRONMENT = env.str("PAYSTACK_ENVIRONMENT", default="test")
 # ---------------------------------------------------------------------------
 RESEND_API_KEY = env.str("RESEND_API_KEY", default="re_test_placeholder")
 MYSTUDIO_OPERATIONS_EMAIL = env.str(
-    "MYSTUDIO_OPERATIONS_EMAIL", 
-    default="operations@mystudio.ng"
+    "MYSTUDIO_OPERATIONS_EMAIL",
+    default="operations@mystudio.ng",
 )
+
+# Outbox worker behaviour. A worker that dies mid-send leaves rows in
+# PROCESSING; they are returned to the retry pool after this timeout.
+EMAIL_OUTBOX_PROCESSING_TIMEOUT_MINUTES = env.int(
+    "EMAIL_OUTBOX_PROCESSING_TIMEOUT_MINUTES", default=15
+)
+EMAIL_OUTBOX_RETENTION_DAYS = env.int("EMAIL_OUTBOX_RETENTION_DAYS", default=30)
