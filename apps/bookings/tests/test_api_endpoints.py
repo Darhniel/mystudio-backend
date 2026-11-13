@@ -282,3 +282,74 @@ def test_admin_blocked_slot_requires_auth(studio, tomorrow, api_client):
         "/api/v1/bookings/admin/blocked-slots/", payload, format="json"
     )
     assert response.status_code == 401
+
+
+# ---------------------------------------------------------------------------
+# Public endpoint hardening
+# ---------------------------------------------------------------------------
+def test_public_endpoints_ignore_invalid_bearer_tokens(studio, tomorrow, api_client):
+    api_client.credentials(HTTP_AUTHORIZATION="Bearer definitely-not-a-jwt")
+
+    response = api_client.get(
+        f"/api/v1/bookings/studios/{studio.slug}/availability/",
+        {"date": tomorrow.isoformat(), "duration_hours": 1},
+    )
+
+    assert response.status_code == 200
+
+
+def test_public_booking_retrieve_accepts_token_header(studio, tomorrow, api_client):
+    booking = Booking.objects.create(
+        studio=studio,
+        customer_full_name="Test",
+        customer_email="test@example.com",
+        customer_phone="123",
+        start_time=make_aware_datetime(tomorrow, 10),
+        end_time=make_aware_datetime(tomorrow, 12),
+        duration_hours=2,
+        studio_hourly_price_kobo=250_000,
+        studio_subtotal_kobo=500_000,
+        equipment_subtotal_kobo=0,
+        total_amount_kobo=500_000,
+        status=BookingStatus.PENDING_PAYMENT,
+        payment_hold_expires_at=timezone.now() + timedelta(minutes=10),
+        terms_accepted_at=timezone.now(),
+    )
+
+    response = api_client.get(
+        f"/api/v1/bookings/{booking.reference}/",
+        HTTP_X_BOOKING_TOKEN=booking.access_token,
+    )
+
+    assert response.status_code == 200
+    assert response.data["booking_reference"] == booking.reference
+
+
+def test_booking_creation_is_throttled(studio, tomorrow, api_client, monkeypatch):
+    from django.conf import settings as django_settings
+
+    # SimpleRateThrottle holds a reference to the rates dict, so mutate it in
+    # place; swapping REST_FRAMEWORK wholesale would not be observed.
+    monkeypatch.setitem(
+        django_settings.REST_FRAMEWORK["DEFAULT_THROTTLE_RATES"],
+        "booking-create",
+        "2/min",
+    )
+
+    payload = {
+        "studio_id": str(studio.id),
+        "date": tomorrow.isoformat(),
+        "start_time": "10:00",
+        "duration_hours": 2,
+        "customer": {"full_name": "John", "email": "john@example.com", "phone": "123"},
+        "equipment": [],
+        "terms_accepted": False,  # invalid on purpose: no inventory is consumed
+    }
+
+    statuses = [
+        api_client.post("/api/v1/bookings/", payload, format="json").status_code
+        for _ in range(3)
+    ]
+
+    assert statuses[:2] == [400, 400]
+    assert statuses[2] == 429

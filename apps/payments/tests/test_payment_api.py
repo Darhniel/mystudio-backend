@@ -335,3 +335,49 @@ def test_admin_payment_filtering(pending_booking, admin_user, api_client):
     assert response.status_code == 200
     assert len(response.data["results"]) == 1
     assert response.data["results"][0]["paystack_reference"] == "REF-FILTER-1"
+
+
+def test_public_payment_status_ignores_invalid_bearer_token(
+    pending_booking, api_client
+):
+    payment = Payment.objects.create(
+        booking=pending_booking,
+        paystack_reference="PY-PUBLIC-AUTH",
+        amount_kobo=pending_booking.total_amount_kobo,
+        currency="NGN",
+        status=PaymentStatus.INITIALIZED,
+    )
+    api_client.credentials(HTTP_AUTHORIZATION="Bearer not-a-jwt")
+
+    response = api_client.get(
+        f"/api/v1/payments/{payment.paystack_reference}/status/",
+        HTTP_X_BOOKING_TOKEN=pending_booking.access_token,
+    )
+
+    assert response.status_code == 200
+
+
+@patch("apps.payments.services.paystack_client.refund_transaction")
+def test_admin_refund_payment_success(
+    mock_refund, pending_booking, admin_user, api_client
+):
+    payment = Payment.objects.create(
+        booking=pending_booking,
+        paystack_reference="REF-API-REFUND",
+        amount_kobo=pending_booking.total_amount_kobo,
+        currency="NGN",
+        status=PaymentStatus.SUCCESS,
+        paid_at=timezone.now(),
+    )
+    mock_refund.return_value = {"id": 555, "reference": "RF-API"}
+
+    api_client.force_authenticate(user=admin_user)
+    response = api_client.post(
+        f"/api/v1/payments/admin/{payment.id}/refund/",
+        {"reason": "Customer cancelled"},
+        format="json",
+    )
+
+    assert response.status_code == 200
+    assert response.data["status"] == PaymentStatus.REFUNDED
+    assert response.data["refund_reference"] == "RF-API"

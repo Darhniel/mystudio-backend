@@ -5,6 +5,7 @@ from django.urls import path
 from apps.payments.api.views import (
     AdminPaymentDetailAPIView,
     AdminPaymentListAPIView,
+    AdminPaymentRefundAPIView,
     PaystackWebhookAPIView,
     PaymentInitializeAPIView,
     PaymentStatusAPIView,
@@ -30,5 +31,10 @@ urlpatterns = [
         "admin/<uuid:payment_id>/",
         AdminPaymentDetailAPIView.as_view(),
         name="admin-payment-detail",
+    ),
+    path(
+        "admin/<uuid:payment_id>/refund/",
+        AdminPaymentRefundAPIView.as_view(),
+        name="admin-payment-refund",
     ),
 ]

@@ -122,8 +122,19 @@ class AdminPaymentSerializer(serializers.ModelSerializer):
             "paid_at",
             "verified_at",
             "review_reason",
+            "refund_reason",
+            "refund_reference",
+            "refunded_at",
             "created_at",
             "booking_reference",
             "customer_email",
         )
         read_only_fields = fields
+
+
+class PaymentRefundSerializer(serializers.Serializer):
+    """Administrative refund request for a charged payment."""
+
+    reason = serializers.CharField(
+        max_length=255, required=False, allow_blank=True, default=""
+    )

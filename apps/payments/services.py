@@ -5,7 +5,7 @@ import json
 import logging
 import secrets
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 
 
 from django.conf import settings
@@ -169,12 +169,87 @@ PAYSTACK_STATUS_MAP = {
 }
 
 
+def _parse_paid_at(raw_value, fallback):
+    """Parse Paystack's ISO timestamp into an aware datetime."""
+    if not raw_value:
+        return None
+
+    parsed = parse_datetime(raw_value)
+    if parsed is None:
+        try:
+            parsed = datetime.fromisoformat(str(raw_value).replace("Z", "+00:00"))
+        except (TypeError, ValueError):
+            return fallback
+
+    if timezone.is_naive(parsed):
+        parsed = timezone.make_aware(parsed, timezone.get_current_timezone())
+    return parsed
+
+
+def _sanitize_gateway_response(verified_data: dict) -> dict:
+    """Keep only the fields support staff need, never the full auth payload."""
+    authorization = verified_data.get("authorization") or {}
+    if not isinstance(authorization, dict):
+        authorization = {}
+
+    safe_authorization = {
+        key: authorization[key]
+        for key in ("card_type", "last4", "bank", "exp_month", "exp_year")
+        if authorization.get(key) is not None
+    }
+
+    return {
+        "status": verified_data.get("status"),
+        "message": verified_data.get("message"),
+        "gateway_response": verified_data.get("gateway_response"),
+        "channel": verified_data.get("channel"),
+        "authorization": safe_authorization,
+    }
+
+
+def _queue_review_email(*, payment: Payment) -> None:
+    booking = payment.booking
+    ops_email = getattr(
+        settings, "MYSTUDIO_OPERATIONS_EMAIL", "operations@mystudio.ng"
+    )
+    booking_reference = booking.reference
+    payment_reference = payment.paystack_reference
+    reason = payment.review_reason or "Manual review required."
+    customer_name = booking.customer_full_name
+    customer_email = booking.customer_email
+    amount = f"{payment.amount_kobo / 100:,.2f}"
+    payment_id = payment.pk
+
+    transaction.on_commit(
+        lambda: queue_email_task(
+            event_idempotency_key=f"admin_review_{booking_reference}_{payment_id}",
+            recipient_email=ops_email,
+            notification_type="admin_requires_review",
+            booking_reference=booking_reference,
+            payment_reference=payment_reference,
+            template_name="requires_review_admin",
+            context={
+                "subject": f"ACTION REQUIRED: Payment Review for {booking_reference}",
+                "booking_reference": booking_reference,
+                "customer_name": customer_name,
+                "customer_email": customer_email,
+                "total_amount_naira": amount,
+                "review_reason": reason,
+            },
+        )
+    )
+
+
 def verify_and_process_payment(*, reference: str, access_token: str) -> dict:
     """Securely verify a Paystack transaction and confirm the booking if eligible.
 
     This is the single source of truth for payment verification. It can be
     triggered by the frontend callback or a webhook. It strictly validates
     the provider response and uses row-level locking to prevent race conditions.
+
+    A successful charge whose amount or currency does not match what we
+    requested is never marked FAILED: the customer's money moved, so the
+    payment is parked in REQUIRES_REVIEW for a human to refund or reconcile.
     """
     now = timezone.now()
 
@@ -193,10 +268,10 @@ def verify_and_process_payment(*, reference: str, access_token: str) -> dict:
     try:
         verified_data = paystack_client.verify_transaction(reference=reference)
     except paystack_client.PaystackAPIError as e:
-        logger.error(f"Paystack verification failed for {reference}: {e}")
+        logger.error("Paystack verification failed for %s: %s", reference, e)
         raise ValidationError({"payment": f"Verification failed: {e}"})
 
-    # STEP 3: Validate provider response data
+    # STEP 3: Validate provider response shape
     ps_reference = verified_data.get("reference")
     ps_amount = verified_data.get("amount", 0)
     ps_currency = (verified_data.get("currency") or "").upper()
@@ -207,26 +282,21 @@ def verify_and_process_payment(*, reference: str, access_token: str) -> dict:
 
     if ps_reference != reference:
         raise ValidationError({"reference": "Reference mismatch in provider response."})
-    if ps_amount != payment.amount_kobo:
-        raise ValidationError(
-            {
-                "amount": f"Amount mismatch. Expected {payment.amount_kobo}, got {ps_amount}."
-            }
-        )
-    if ps_currency != "NGN":
-        raise ValidationError(
-            {"currency": f"Currency mismatch. Expected NGN, got {ps_currency}."}
-        )
 
     target_status = PAYSTACK_STATUS_MAP.get(ps_status)
     if not target_status:
         raise ValidationError({"status": f"Unhandled Paystack status: {ps_status}"})
 
+    paid_at = _parse_paid_at(ps_paid_at_raw, now)
+
     # STEP 4: Database transaction with row-level locking
     with transaction.atomic():
         # Lock both records to prevent concurrent webhook/callback race conditions
         locked_payment = (
-            Payment.objects.select_for_update().filter(id=payment.id).first()
+            Payment.objects.select_for_update()
+            .select_related("booking")
+            .filter(id=payment.id)
+            .first()
         )
         locked_booking = (
             Booking.objects.select_for_update().filter(id=payment.booking_id).first()
@@ -235,13 +305,17 @@ def verify_and_process_payment(*, reference: str, access_token: str) -> dict:
         if not locked_payment or not locked_booking:
             raise ValidationError({"system": "Booking or payment record not found."})
 
-        # IDEMPOTENCY: Do not overwrite a previously successful payment
+        # IDEMPOTENCY: do not overwrite an already-resolved payment.
         if locked_payment.status in (
             PaymentStatus.SUCCESS,
             PaymentStatus.REQUIRES_REVIEW,
+            PaymentStatus.REFUND_PENDING,
+            PaymentStatus.REFUNDED,
         ):
             logger.info(
-                f"Payment {reference} already resolved as {locked_payment.status}. Idempotent return."
+                "Payment %s already resolved as %s. Idempotent return.",
+                reference,
+                locked_payment.status,
             )
             return {
                 "status": locked_payment.status,
@@ -249,17 +323,56 @@ def verify_and_process_payment(*, reference: str, access_token: str) -> dict:
                 "message": "Payment already processed.",
             }
 
-        # Parse paid_at safely
-        paid_at = None
-        if ps_paid_at_raw:
-            try:
-                paid_at = parse_datetime(ps_paid_at_raw)
-            except Exception:
-                paid_at = now
+        # STEP 5: Persist verified metadata before deciding the outcome.
+        locked_payment.paystack_transaction_id = (
+            str(ps_transaction_id)
+            if ps_transaction_id
+            else locked_payment.paystack_transaction_id
+        )
+        locked_payment.payment_channel = ps_channel or locked_payment.payment_channel
+        locked_payment.verified_at = now
+        locked_payment.gateway_response = _sanitize_gateway_response(verified_data)
 
-        # STEP 5: Handle based on verified status
+        # A charged payment with the wrong amount/currency is a money
+        # integrity problem, not a failed payment.
+        if target_status == PaymentStatus.SUCCESS and (
+            ps_amount != locked_payment.amount_kobo or ps_currency != "NGN"
+        ):
+            reason = (
+                f"Amount/currency mismatch: expected "
+                f"{locked_payment.amount_kobo} NGN, got {ps_amount} "
+                f"{ps_currency or 'unknown'}."
+            )
+            locked_payment.status = PaymentStatus.REQUIRES_REVIEW
+            locked_payment.review_reason = reason[:255]
+            if paid_at is not None:
+                locked_payment.paid_at = paid_at
+            locked_payment.save(
+                update_fields=[
+                    "status",
+                    "review_reason",
+                    "paystack_transaction_id",
+                    "payment_channel",
+                    "paid_at",
+                    "verified_at",
+                    "gateway_response",
+                    "updated_at",
+                ]
+            )
+            _queue_review_email(payment=locked_payment)
+            logger.error(
+                "Payment %s succeeded with mismatched terms; flagged for review: %s",
+                reference,
+                reason,
+            )
+            return {
+                "status": locked_payment.status,
+                "booking_status": locked_booking.status,
+                "message": reason,
+                "requires_review": True,
+            }
+
         if target_status == PaymentStatus.SUCCESS:
-            # Determine if we can fulfill the booking
             can_fulfill = False
 
             # Check if booking is still valid (PENDING_PAYMENT or EXPIRED but slot is free)
@@ -299,15 +412,15 @@ def verify_and_process_payment(*, reference: str, access_token: str) -> dict:
                 ):
                     can_fulfill = True
 
-            
-
             if can_fulfill:
                 # Auto-confirm (whether within hold period or late but still available)
                 locked_booking.status = BookingStatus.CONFIRMED
                 locked_booking.save(update_fields=["status", "updated_at"])
                 locked_payment.status = PaymentStatus.SUCCESS
                 logger.info(
-                    f"Booking {locked_booking.reference} confirmed via verified payment {reference}"
+                    "Booking %s confirmed via verified payment %s",
+                    locked_booking.reference,
+                    reference,
                 )
 
                 b_ref = locked_booking.reference
@@ -319,7 +432,9 @@ def verify_and_process_payment(*, reference: str, access_token: str) -> dict:
                 amt = f"{locked_payment.amount_kobo / 100:,.2f}"
                 chan = locked_payment.payment_channel or "Card"
                 p_ref = locked_payment.paystack_reference
-                ops_email = getattr(settings, "MYSTUDIO_OPERATIONS_EMAIL", "operations@mystudio.ng")
+                ops_email = getattr(
+                    settings, "MYSTUDIO_OPERATIONS_EMAIL", "operations@mystudio.ng"
+                )
 
                 # Queue emails AFTER transaction commits
                 transaction.on_commit(
@@ -369,36 +484,13 @@ def verify_and_process_payment(*, reference: str, access_token: str) -> dict:
                 locked_payment.review_reason = (
                     "Late payment: requested slot is no longer available."
                 )
-                b_ref = locked_booking.reference
-                c_name = locked_booking.customer_full_name
-                c_email = locked_booking.customer_email
-                amt = f"{locked_payment.amount_kobo / 100:,.2f}"
-                reason = locked_payment.review_reason
-                ops_email = getattr(settings, "MYSTUDIO_OPERATIONS_EMAIL", "operations@mystudio.ng")
-
-                # Queue manual review alert to operations
-                transaction.on_commit(
-                    lambda: queue_email_task(
-                        event_idempotency_key=f"admin_review_{b_ref}_{locked_payment.id}",
-                        recipient_email=ops_email,
-                        notification_type="admin_requires_review",
-                        booking_reference=b_ref,
-                        payment_reference=locked_payment.paystack_reference,
-                        template_name="requires_review_admin",
-                        context={
-                            "subject": f"ACTION REQUIRED: Late Payment Review for {b_ref}",
-                            "booking_reference": b_ref,
-                            "customer_name": c_name,
-                            "customer_email": c_email,
-                            "total_amount_naira": amt,
-                            "review_reason": reason,
-                        },
-                    )
-                )
+                _queue_review_email(payment=locked_payment)
 
                 logger.warning(
-                    f"Payment {reference} succeeded, but booking {locked_booking.reference} "
-                    f"slot is no longer available. Flagged for review."
+                    "Payment %s succeeded, but booking %s slot is no longer "
+                    "available. Flagged for review.",
+                    reference,
+                    locked_booking.reference,
                 )
 
         elif target_status in (
@@ -409,7 +501,7 @@ def verify_and_process_payment(*, reference: str, access_token: str) -> dict:
             # Transient states: update status but do NOT mark as failed
             locked_payment.status = target_status
             logger.info(
-                f"Payment {reference} is {target_status}. Awaiting final status."
+                "Payment %s is %s. Awaiting final status.", reference, target_status
             )
 
         elif target_status in (
@@ -419,23 +511,11 @@ def verify_and_process_payment(*, reference: str, access_token: str) -> dict:
         ):
             # Terminal failure states
             locked_payment.status = target_status
-            logger.info(f"Payment {reference} resolved as {target_status}.")
+            logger.info("Payment %s resolved as %s.", reference, target_status)
 
-        # STEP 6: Persist payment metadata
-        locked_payment.paystack_transaction_id = (
-            str(ps_transaction_id) if ps_transaction_id else None
-        )
-        locked_payment.payment_channel = ps_channel
-        if target_status == PaymentStatus.SUCCESS:
+        # STEP 6: Persist the outcome.
+        if target_status == PaymentStatus.SUCCESS and paid_at is not None:
             locked_payment.paid_at = paid_at
-        locked_payment.verified_at = now
-        locked_payment.gateway_response = {
-            "status": verified_data.get("status"),
-            "message": verified_data.get("message"),
-            "gateway_response": verified_data.get("gateway_response"),
-            "channel": ps_channel,
-            "authorization": verified_data.get("authorization", {}),
-        }
 
         locked_payment.save(
             update_fields=[
@@ -455,6 +535,164 @@ def verify_and_process_payment(*, reference: str, access_token: str) -> dict:
             "booking_status": locked_booking.status,
             "payment_reference": locked_payment.paystack_reference,
         }
+
+
+def refund_payment(*, payment: Payment, reason: str = "", requested_by=None) -> Payment:
+    """Refund a charged payment through Paystack and record the outcome.
+
+    Only payments that actually moved money (SUCCESS or REQUIRES_REVIEW) can
+    be refunded. The row moves through REFUND_PENDING while the gateway call is
+    in flight so a concurrent admin cannot request the same refund twice.
+    """
+    now = timezone.now()
+
+    with transaction.atomic():
+        locked_payment = (
+            Payment.objects.select_for_update()
+            .select_related("booking")
+            .filter(id=payment.id)
+            .first()
+        )
+        if locked_payment is None:
+            raise ValidationError({"payment": "Payment not found."})
+
+        if locked_payment.status == PaymentStatus.REFUNDED:
+            raise ValidationError({"payment": "This payment was already refunded."})
+        if locked_payment.status == PaymentStatus.REFUND_PENDING:
+            raise ValidationError(
+                {"payment": "A refund is already pending for this payment."}
+            )
+        if locked_payment.status not in (
+            PaymentStatus.SUCCESS,
+            PaymentStatus.REQUIRES_REVIEW,
+        ):
+            raise ValidationError(
+                {"payment": "Only successful or under-review payments can be refunded."}
+            )
+
+        previous_status = locked_payment.status
+        locked_payment.status = PaymentStatus.REFUND_PENDING
+        locked_payment.refund_reason = reason[:255]
+        locked_payment.save(
+            update_fields=["status", "refund_reason", "updated_at"]
+        )
+
+        payment_id = locked_payment.id
+        paystack_reference = locked_payment.paystack_reference
+        amount_kobo = locked_payment.amount_kobo
+        booking_reference = locked_payment.booking.reference
+
+    try:
+        result = paystack_client.refund_transaction(
+            reference=paystack_reference, amount_kobo=amount_kobo
+        )
+    except paystack_client.PaystackAPIError as e:
+        with transaction.atomic():
+            failed_payment = Payment.objects.select_for_update().get(id=payment_id)
+            failed_payment.status = previous_status
+            failed_payment.save(update_fields=["status", "updated_at"])
+        logger.error("Refund failed for payment %s: %s", paystack_reference, e)
+        raise ValidationError(
+            {"payment": "Refund could not be processed with Paystack."}
+        )
+
+    with transaction.atomic():
+        refunded_payment = (
+            Payment.objects.select_for_update()
+            .select_related("booking")
+            .get(id=payment_id)
+        )
+        refunded_payment.status = PaymentStatus.REFUNDED
+        refunded_payment.refunded_at = timezone.now()
+        refunded_payment.review_reason = ""
+        refunded_payment.refund_reference = str(
+            (result or {}).get("reference")
+            or (result or {}).get("id")
+            or (result or {}).get("transaction")
+            or ""
+        )[:100]
+        refunded_payment.save(
+            update_fields=[
+                "status",
+                "refunded_at",
+                "refund_reference",
+                "refund_reason",
+                "review_reason",
+                "updated_at",
+            ]
+        )
+
+    logger.info(
+        "Payment %s for booking %s refunded by %s. Reason: %s",
+        paystack_reference,
+        booking_reference,
+        requested_by,
+        reason or "not supplied",
+    )
+    return refunded_payment
+
+
+def reconcile_stale_payments(
+    *, older_than_minutes: int = 30, limit: int = 100
+) -> dict:
+    """Re-verify payments that never reached a terminal state.
+
+    Payment attempts can be stranded when the browser closes, the callback is
+    lost, or a webhook is never delivered. This sweep asks Paystack for the
+    authoritative status and lets the normal verification path update the
+    booking. It never mutates a resolved payment.
+    """
+    cutoff = timezone.now() - timedelta(minutes=older_than_minutes)
+    stale = list(
+        Payment.objects.select_related("booking")
+        .filter(
+            status__in=[
+                PaymentStatus.INITIALIZING,
+                PaymentStatus.INITIALIZED,
+                PaymentStatus.PENDING,
+                PaymentStatus.ONGOING,
+                PaymentStatus.PROCESSING,
+            ],
+            created_at__lte=cutoff,
+        )
+        .order_by("created_at")[:limit]
+    )
+
+    checked = 0
+    resolved = 0
+    failed = 0
+
+    for payment in stale:
+        checked += 1
+        try:
+            verify_and_process_payment(
+                reference=payment.paystack_reference,
+                access_token=payment.booking.access_token,
+            )
+            resolved += 1
+        except ValidationError as e:
+            failed += 1
+            logger.warning(
+                "Reconciliation could not resolve payment %s: %s",
+                payment.paystack_reference,
+                e,
+            )
+        except Exception:
+            failed += 1
+            logger.exception(
+                "Reconciliation crashed for payment %s",
+                payment.paystack_reference,
+            )
+
+    if checked:
+        logger.info(
+            "Reconciled %s stale payments (%s resolved, %s failed).",
+            checked,
+            resolved,
+            failed,
+        )
+
+    return {"checked": checked, "resolved": resolved, "failed": failed}
 
 
 def process_paystack_webhook(
@@ -553,7 +791,12 @@ def process_paystack_webhook(
         )
         return {"status": "failed", "message": "Unknown reference"}
 
-    if payment.status in (PaymentStatus.SUCCESS, PaymentStatus.REQUIRES_REVIEW):
+    if payment.status in (
+        PaymentStatus.SUCCESS,
+        PaymentStatus.REQUIRES_REVIEW,
+        PaymentStatus.REFUND_PENDING,
+        PaymentStatus.REFUNDED,
+    ):
         finish_event(status_value=WebhookEventStatus.SUCCESS)
         return {
             "status": payment.status,
@@ -577,18 +820,28 @@ def process_paystack_webhook(
         if any(
             field in validation_fields for field in ("amount", "currency", "reference")
         ):
+            # The customer may already have been charged. Never bury a money
+            # discrepancy as FAILED; park it for a human decision.
             with transaction.atomic():
                 locked_payment = Payment.objects.select_for_update().get(pk=payment.pk)
                 if locked_payment.status not in (
                     PaymentStatus.SUCCESS,
                     PaymentStatus.REQUIRES_REVIEW,
+                    PaymentStatus.REFUND_PENDING,
+                    PaymentStatus.REFUNDED,
                 ):
-                    locked_payment.status = PaymentStatus.FAILED
+                    locked_payment.status = PaymentStatus.REQUIRES_REVIEW
+                    locked_payment.review_reason = str(e)[:255]
                     locked_payment.gateway_response = {
                         "error": "amount_currency_mismatch"
                     }
                     locked_payment.save(
-                        update_fields=["status", "gateway_response", "updated_at"]
+                        update_fields=[
+                            "status",
+                            "review_reason",
+                            "gateway_response",
+                            "updated_at",
+                        ]
                     )
         return {"status": "failed", "message": "Validation failed"}
     except Exception as e:

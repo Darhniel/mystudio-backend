@@ -99,3 +99,44 @@ def verify_transaction(*, reference: str) -> dict:
     except ValueError:
         logger.error("Paystack returned invalid JSON response")
         raise PaystackAPIError("Invalid response from payment gateway")
+
+
+def refund_transaction(*, reference: str, amount_kobo: int | None = None) -> dict:
+    """Request a (full or partial) refund for a transaction.
+
+    Paystack treats the ``transaction`` field as the reference or transaction
+    id. Omitting ``amount`` asks for a full refund.
+    """
+    url = f"{PAYSTACK_BASE_URL}/refund"
+    payload = {"transaction": reference}
+    if amount_kobo is not None:
+        payload["amount"] = amount_kobo
+
+    try:
+        response = requests.post(url, json=payload, headers=_get_headers(), timeout=10)
+        response.raise_for_status()
+        data = response.json()
+
+        if not data.get("status"):
+            error_msg = data.get("message", "Paystack refund failed")
+            logger.error("Paystack refund failed: %s", error_msg)
+            raise PaystackAPIError(error_msg)
+
+        return data.get("data") or {}
+
+    except requests.exceptions.Timeout:
+        logger.error("Paystack refund timed out")
+        raise PaystackAPIError("Payment gateway timeout")
+    except requests.exceptions.HTTPError as e:
+        logger.error(
+            "Paystack refund HTTP error: %s - %s",
+            e.response.status_code,
+            e.response.text,
+        )
+        raise PaystackAPIError("Payment gateway communication error")
+    except requests.exceptions.RequestException as e:
+        logger.error("Paystack refund request failed: %s", e)
+        raise PaystackAPIError("Payment gateway communication error")
+    except ValueError:
+        logger.error("Paystack returned invalid JSON response")
+        raise PaystackAPIError("Invalid response from payment gateway")

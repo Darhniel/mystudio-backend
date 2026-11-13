@@ -16,7 +16,13 @@ from apps.bookings.models import Booking, BookingStatus
 from apps.bookings.utils import make_aware_datetime
 from apps.payments.models import Payment, PaymentStatus
 from apps.payments.paystack_client import PaystackAPIError
-from apps.payments.services import initialize_payment, process_paystack_webhook
+from apps.payments.services import (
+    initialize_payment,
+    process_paystack_webhook,
+    reconcile_stale_payments,
+    refund_payment,
+    verify_and_process_payment,
+)
 from apps.studios.models import Studio
 
 pytestmark = pytest.mark.django_db
@@ -260,7 +266,7 @@ def test_late_payment_flagged_if_unavailable(mock_verify, expired_booking, tomor
 # Amount / currency validation
 # ---------------------------------------------------------------------------
 @patch("apps.payments.services.paystack_client.verify_transaction")
-def test_amount_mismatch_marks_payment_failed(mock_verify, pending_booking):
+def test_amount_mismatch_marks_payment_for_review(mock_verify, pending_booking):
     payment = Payment.objects.create(
         booking=pending_booking,
         paystack_reference="REF-MISMATCH",
@@ -279,12 +285,14 @@ def test_amount_mismatch_marks_payment_failed(mock_verify, pending_booking):
     process_success_webhook("REF-MISMATCH")
 
     payment.refresh_from_db()
-    assert payment.status == PaymentStatus.FAILED
-    assert payment.gateway_response.get("error") == "amount_currency_mismatch"
+    assert payment.status == PaymentStatus.REQUIRES_REVIEW
+    assert "mismatch" in payment.review_reason.lower()
+    pending_booking.refresh_from_db()
+    assert pending_booking.status == BookingStatus.PENDING_PAYMENT
 
 
 @patch("apps.payments.services.paystack_client.verify_transaction")
-def test_currency_mismatch_marks_payment_failed(mock_verify, pending_booking):
+def test_currency_mismatch_marks_payment_for_review(mock_verify, pending_booking):
     payment = Payment.objects.create(
         booking=pending_booking,
         paystack_reference="REF-CUR",
@@ -303,4 +311,150 @@ def test_currency_mismatch_marks_payment_failed(mock_verify, pending_booking):
     process_success_webhook("REF-CUR")
 
     payment.refresh_from_db()
+    assert payment.status == PaymentStatus.REQUIRES_REVIEW
+    assert "mismatch" in payment.review_reason.lower()
+
+
+# ---------------------------------------------------------------------------
+# Refunds
+# ---------------------------------------------------------------------------
+def _successful_payment(pending_booking, reference="REF-REFUND"):
+    return Payment.objects.create(
+        booking=pending_booking,
+        paystack_reference=reference,
+        amount_kobo=pending_booking.total_amount_kobo,
+        currency="NGN",
+        status=PaymentStatus.SUCCESS,
+        paid_at=timezone.now(),
+    )
+
+
+@patch("apps.payments.services.paystack_client.refund_transaction")
+def test_refund_payment_marks_payment_refunded(mock_refund, pending_booking):
+    payment = _successful_payment(pending_booking)
+    mock_refund.return_value = {"id": 98765, "reference": "RF-1"}
+
+    result = refund_payment(payment=payment, reason="Customer request")
+
+    assert result.status == PaymentStatus.REFUNDED
+    assert result.refund_reference == "RF-1"
+    assert result.refunded_at is not None
+    assert result.refund_reason == "Customer request"
+
+    mock_refund.assert_called_once_with(
+        reference="REF-REFUND", amount_kobo=pending_booking.total_amount_kobo
+    )
+
+
+@patch("apps.payments.services.paystack_client.refund_transaction")
+def test_refund_failure_restores_previous_status(mock_refund, pending_booking):
+    payment = _successful_payment(pending_booking, reference="REF-REFUND-FAIL")
+    mock_refund.side_effect = PaystackAPIError("gateway down")
+
+    with pytest.raises(ValidationError):
+        refund_payment(payment=payment, reason="Customer request")
+
+    payment.refresh_from_db()
+    assert payment.status == PaymentStatus.SUCCESS
+    assert payment.refunded_at is None
+
+
+def test_refund_rejects_unpaid_payment(pending_booking):
+    payment = Payment.objects.create(
+        booking=pending_booking,
+        paystack_reference="REF-NOT-PAID",
+        amount_kobo=200_000,
+        status=PaymentStatus.FAILED,
+    )
+
+    with pytest.raises(ValidationError) as exc_info:
+        refund_payment(payment=payment)
+
+    assert "payment" in exc_info.value.message_dict
+    payment.refresh_from_db()
     assert payment.status == PaymentStatus.FAILED
+
+
+# ---------------------------------------------------------------------------
+# Reconciliation
+# ---------------------------------------------------------------------------
+@patch("apps.payments.services.paystack_client.verify_transaction")
+def test_reconcile_verifies_stale_payments(mock_verify, pending_booking):
+    payment = Payment.objects.create(
+        booking=pending_booking,
+        paystack_reference="REF-STALE",
+        amount_kobo=pending_booking.total_amount_kobo,
+        status=PaymentStatus.INITIALIZED,
+    )
+    Payment.objects.filter(pk=payment.pk).update(
+        created_at=timezone.now() - timedelta(hours=2)
+    )
+    mock_verify.return_value = {
+        "reference": "REF-STALE",
+        "amount": pending_booking.total_amount_kobo,
+        "currency": "NGN",
+        "status": "success",
+        "id": "TXN-STALE",
+        "channel": "card",
+    }
+
+    result = reconcile_stale_payments(older_than_minutes=30)
+
+    assert result == {"checked": 1, "resolved": 1, "failed": 0}
+    payment.refresh_from_db()
+    assert payment.status == PaymentStatus.SUCCESS
+    pending_booking.refresh_from_db()
+    assert pending_booking.status == BookingStatus.CONFIRMED
+
+
+def test_reconcile_ignores_recent_payments(pending_booking):
+    Payment.objects.create(
+        booking=pending_booking,
+        paystack_reference="REF-FRESH",
+        amount_kobo=200_000,
+        status=PaymentStatus.INITIALIZED,
+    )
+
+    assert reconcile_stale_payments(older_than_minutes=30)["checked"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Verified payload hygiene
+# ---------------------------------------------------------------------------
+@patch("apps.payments.services.paystack_client.verify_transaction")
+def test_verification_stores_an_aware_paid_at_and_sanitized_authorization(
+    mock_verify, pending_booking
+):
+    payment = Payment.objects.create(
+        booking=pending_booking,
+        paystack_reference="REF-HYGIENE",
+        amount_kobo=pending_booking.total_amount_kobo,
+        status=PaymentStatus.INITIALIZED,
+    )
+    mock_verify.return_value = {
+        "reference": "REF-HYGIENE",
+        "amount": pending_booking.total_amount_kobo,
+        "currency": "NGN",
+        "status": "success",
+        "id": "TXN-HYGIENE",
+        "channel": "card",
+        # Paystack sometimes omits the timezone offset.
+        "paid_at": "2026-11-12T10:05:00",
+        "authorization": {
+            "authorization_code": "AUTH_secret",
+            "signature": "sig_secret",
+            "last4": "4081",
+            "card_type": "visa",
+            "bank": "Test Bank",
+        },
+    }
+
+    verify_and_process_payment(
+        reference="REF-HYGIENE", access_token=pending_booking.access_token
+    )
+
+    payment.refresh_from_db()
+    assert timezone.is_aware(payment.paid_at)
+    assert payment.gateway_response["authorization"]["last4"] == "4081"
+    assert "authorization_code" not in payment.gateway_response["authorization"]
+    assert "signature" not in payment.gateway_response["authorization"]

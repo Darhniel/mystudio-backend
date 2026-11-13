@@ -8,6 +8,7 @@ from django.utils import timezone
 from rest_framework import generics, status
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
+from rest_framework.throttling import ScopedRateThrottle
 from drf_spectacular.utils import extend_schema, OpenApiParameter, OpenApiTypes
 
 from apps.accounts.api.permissions import IsOwnerOrManager
@@ -19,6 +20,7 @@ from apps.bookings.api.serializers import (
     BookingResponseSerializer,
 )
 from apps.bookings.models import BlockedSlot, Booking, BookingStatus
+from apps.common.api.guest_tokens import BOOKING_TOKEN_HEADER, get_booking_token
 from apps.studios.models import Studio
 
 
@@ -42,6 +44,9 @@ from apps.studios.models import Studio
 )
 class PublicStudioAvailabilityAPIView(generics.RetrieveAPIView):
     permission_classes = [AllowAny]
+    authentication_classes = []
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "availability-read"
     lookup_field = "slug"
     serializer_class = None
 
@@ -128,6 +133,9 @@ class PublicStudioAvailabilityAPIView(generics.RetrieveAPIView):
 @extend_schema(auth=[])
 class PublicBookingCreateAPIView(generics.CreateAPIView):
     permission_classes = [AllowAny]
+    authentication_classes = []
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "booking-create"
     serializer_class = BookingCreateSerializer
 
     def create(self, request, *args, **kwargs):
@@ -141,9 +149,16 @@ class PublicBookingCreateAPIView(generics.CreateAPIView):
 @extend_schema(
     parameters=[
         OpenApiParameter(
+            name=BOOKING_TOKEN_HEADER,
+            description="High-entropy booking access token (preferred).",
+            required=False,
+            type=OpenApiTypes.STR,
+            location=OpenApiParameter.HEADER,
+        ),
+        OpenApiParameter(
             name="token",
-            description="High-entropy access token",
-            required=True,
+            description="Deprecated: send the token as X-Booking-Token instead.",
+            required=False,
             type=OpenApiTypes.STR,
             location=OpenApiParameter.QUERY,
         ),
@@ -152,6 +167,9 @@ class PublicBookingCreateAPIView(generics.CreateAPIView):
 )
 class PublicBookingRetrieveAPIView(generics.RetrieveAPIView):
     permission_classes = [AllowAny]
+    authentication_classes = []
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "booking-read"
     serializer_class = BookingResponseSerializer
     lookup_field = "reference"
     lookup_url_kwarg = "reference"
@@ -163,7 +181,7 @@ class PublicBookingRetrieveAPIView(generics.RetrieveAPIView):
 
     def retrieve(self, request, *args, **kwargs):
         instance = self.get_object()
-        token = request.query_params.get("token")
+        token = get_booking_token(request)
 
         if not token or not secrets.compare_digest(token, instance.access_token):
             return Response(

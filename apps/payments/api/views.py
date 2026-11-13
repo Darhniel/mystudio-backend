@@ -1,6 +1,7 @@
 """API views for payments."""
 
 import logging
+import secrets
 
 from django.core.exceptions import ValidationError
 from django.views.decorators.csrf import csrf_exempt
@@ -8,6 +9,7 @@ from django.utils.decorators import method_decorator
 from rest_framework import generics, status
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
+from rest_framework.throttling import ScopedRateThrottle
 from drf_spectacular.utils import (
     extend_schema,
     OpenApiParameter,
@@ -16,14 +18,16 @@ from drf_spectacular.utils import (
 )
 
 from apps.accounts.api.permissions import IsAdministrativeStaff
+from apps.common.api.guest_tokens import BOOKING_TOKEN_HEADER, get_booking_token
 from apps.payments.api.serializers import (
     AdminPaymentSerializer,
     PaymentInitializeSerializer,
     PaymentStatusSerializer,
     PaymentVerifySerializer,
+    PaymentRefundSerializer,
 )
 from apps.payments.models import Payment
-from apps.payments.services import process_paystack_webhook
+from apps.payments.services import process_paystack_webhook, refund_payment
 from apps.payments import webhook_utils
 
 logger = logging.getLogger("mystudio.payments")
@@ -34,6 +38,9 @@ class PaymentInitializeAPIView(generics.CreateAPIView):
     """Initialize a Paystack transaction for a pending booking."""
 
     permission_classes = [AllowAny]
+    authentication_classes = []
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "payment-initialize"
     serializer_class = PaymentInitializeSerializer
 
     def create(self, request, *args, **kwargs):
@@ -48,6 +55,9 @@ class PaymentVerifyAPIView(generics.CreateAPIView):
     """Verify a Paystack transaction and confirm the booking if eligible."""
 
     permission_classes = [AllowAny]
+    authentication_classes = []
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "payment-verify"
     serializer_class = PaymentVerifySerializer
 
     def create(self, request, *args, **kwargs):
@@ -58,26 +68,42 @@ class PaymentVerifyAPIView(generics.CreateAPIView):
             return Response(result, status=status.HTTP_200_OK)
         except ValidationError as e:
             return Response(e.message_dict, status=status.HTTP_400_BAD_REQUEST)
-        except Exception as e:
-            return Response({"detail": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+        except Exception:
+            # Never echo raw exception text: it can contain provider payloads
+            # or internal identifiers.
+            logger.exception("Unexpected payment verification failure")
+            return Response(
+                {"detail": "Payment verification failed. Please try again."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
 
 
 @extend_schema(
     tags=["Payments - Public"],
     parameters=[
         OpenApiParameter(
+            name=BOOKING_TOKEN_HEADER,
+            description="Secure access token for the booking (preferred).",
+            required=False,
+            type=OpenApiTypes.STR,
+            location=OpenApiParameter.HEADER,
+        ),
+        OpenApiParameter(
             name="booking_access_token",
-            description="Secure access token for the booking",
-            required=True,
+            description="Deprecated: send the token as X-Booking-Token instead.",
+            required=False,
             type=OpenApiTypes.STR,
             location=OpenApiParameter.QUERY,
-        )
+        ),
     ],
 )
 class PaymentStatusAPIView(generics.RetrieveAPIView):
     """Retrieve the status of a payment and its associated booking."""
 
     permission_classes = [AllowAny]
+    authentication_classes = []
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "booking-read"
     serializer_class = PaymentStatusSerializer
     lookup_field = "paystack_reference"
     lookup_url_kwarg = "reference"
@@ -87,9 +113,11 @@ class PaymentStatusAPIView(generics.RetrieveAPIView):
 
     def retrieve(self, request, *args, **kwargs):
         instance = self.get_object()
-        token = request.query_params.get("booking_access_token")
+        token = get_booking_token(
+            request, query_param="booking_access_token"
+        )
 
-        if not token or not __import__("secrets").compare_digest(
+        if not token or not secrets.compare_digest(
             token, instance.booking.access_token
         ):
             return Response(
@@ -116,6 +144,7 @@ class PaystackWebhookAPIView(generics.GenericAPIView):
     """Handle Paystack webhook events."""
 
     permission_classes = [AllowAny]
+    authentication_classes = []
 
     def post(self, request, *args, **kwargs):
         raw_body = request.body
@@ -178,3 +207,30 @@ class AdminPaymentDetailAPIView(generics.RetrieveAPIView):
     queryset = Payment.objects.select_related("booking")
     lookup_field = "id"
     lookup_url_kwarg = "payment_id"
+
+
+@extend_schema(tags=["Payments - Admin"])
+class AdminPaymentRefundAPIView(generics.GenericAPIView):
+    """Refund a charged payment (the resolution for REQUIRES_REVIEW rows)."""
+
+    permission_classes = [IsAuthenticated, IsAdministrativeStaff]
+    serializer_class = PaymentRefundSerializer
+    queryset = Payment.objects.select_related("booking")
+    lookup_field = "id"
+    lookup_url_kwarg = "payment_id"
+
+    def post(self, request, *args, **kwargs):
+        payment = self.get_object()
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            refunded = refund_payment(
+                payment=payment,
+                reason=serializer.validated_data.get("reason", ""),
+                requested_by=request.user,
+            )
+        except ValidationError as e:
+            return Response(e.message_dict, status=status.HTTP_400_BAD_REQUEST)
+
+        return Response(AdminPaymentSerializer(refunded).data)

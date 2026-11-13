@@ -152,7 +152,7 @@ def test_verify_rejects_invalid_token(
 
 
 @patch("apps.payments.services.paystack_client.verify_transaction")
-def test_verify_rejects_amount_mismatch(
+def test_verify_flags_amount_mismatch_for_review(
     mock_verify, pending_booking, initialized_payment
 ):
     mock_verify.return_value = {
@@ -162,16 +162,24 @@ def test_verify_rejects_amount_mismatch(
         "status": "success",
     }
 
-    with pytest.raises(ValidationError) as exc_info:
-        verify_and_process_payment(
-            reference="REF-VERIFY-123",
-            access_token=pending_booking.access_token,
-        )
-    assert "amount" in exc_info.value.message_dict
+    result = verify_and_process_payment(
+        reference="REF-VERIFY-123",
+        access_token=pending_booking.access_token,
+    )
+
+    assert result["status"] == PaymentStatus.REQUIRES_REVIEW
+    assert result["requires_review"] is True
+
+    initialized_payment.refresh_from_db()
+    assert initialized_payment.status == PaymentStatus.REQUIRES_REVIEW
+    assert "mismatch" in initialized_payment.review_reason.lower()
+
+    pending_booking.refresh_from_db()
+    assert pending_booking.status == BookingStatus.PENDING_PAYMENT
 
 
 @patch("apps.payments.services.paystack_client.verify_transaction")
-def test_verify_rejects_currency_mismatch(
+def test_verify_flags_currency_mismatch_for_review(
     mock_verify, pending_booking, initialized_payment
 ):
     mock_verify.return_value = {
@@ -181,12 +189,16 @@ def test_verify_rejects_currency_mismatch(
         "status": "success",
     }
 
-    with pytest.raises(ValidationError) as exc_info:
-        verify_and_process_payment(
-            reference="REF-VERIFY-123",
-            access_token=pending_booking.access_token,
-        )
-    assert "currency" in exc_info.value.message_dict
+    result = verify_and_process_payment(
+        reference="REF-VERIFY-123",
+        access_token=pending_booking.access_token,
+    )
+
+    assert result["status"] == PaymentStatus.REQUIRES_REVIEW
+
+    initialized_payment.refresh_from_db()
+    assert initialized_payment.status == PaymentStatus.REQUIRES_REVIEW
+    assert "mismatch" in initialized_payment.review_reason.lower()
 
 
 # ---------------------------------------------------------------------------

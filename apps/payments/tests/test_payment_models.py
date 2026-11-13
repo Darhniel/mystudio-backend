@@ -144,7 +144,9 @@ def test_invalid_status_rejected(payment_studio, tomorrow):
     booking = Booking.objects.create(**booking_payload(payment_studio, tomorrow))
     with pytest.raises(IntegrityError):
         with transaction.atomic():
-            Payment.objects.create(**payment_payload(booking, status="refunded"))
+            Payment.objects.create(
+                **payment_payload(booking, status="not_a_real_status")
+            )
 
 
 # ---------------------------------------------------------------------------

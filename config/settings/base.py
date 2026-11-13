@@ -258,6 +258,13 @@ REST_FRAMEWORK = {
         "auth-login": env.str("AUTH_LOGIN_THROTTLE", default="5/min"),
         "auth-refresh": env.str("AUTH_REFRESH_THROTTLE", default="20/min"),
         "auth-verify": env.str("AUTH_VERIFY_THROTTLE", default="20/min"),
+        # Public, unauthenticated endpoints. Booking creation is the most
+        # abuse-sensitive one: each call holds inventory for ten minutes.
+        "availability-read": env.str("AVAILABILITY_THROTTLE", default="120/min"),
+        "booking-read": env.str("BOOKING_READ_THROTTLE", default="60/min"),
+        "booking-create": env.str("BOOKING_CREATE_THROTTLE", default="10/min"),
+        "payment-initialize": env.str("PAYMENT_INITIALIZE_THROTTLE", default="10/min"),
+        "payment-verify": env.str("PAYMENT_VERIFY_THROTTLE", default="20/min"),
     },
 }
 

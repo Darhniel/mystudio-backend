@@ -31,6 +31,8 @@ class PaymentStatus(models.TextChoices):
     FAILED = "failed", "Failed"
     ABANDONED = "abandoned", "Abandoned"
     REQUIRES_REVIEW = "requires_review", "Requires review"
+    REFUND_PENDING = "refund_pending", "Refund pending"
+    REFUNDED = "refunded", "Refunded"
 
     # Paystack-specific transient states
     PENDING = "pending", "Pending"
@@ -147,6 +149,23 @@ class Payment(models.Model):
             "not REQUIRES_REVIEW."
         ),
     )
+    refund_reason = models.CharField(
+        max_length=255,
+        blank=True,
+        default="",
+        help_text="Why the payment was refunded (or requested to be refunded).",
+    )
+    refund_reference = models.CharField(
+        max_length=100,
+        blank=True,
+        default="",
+        help_text="Reference/id returned by the gateway for the refund.",
+    )
+    refunded_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        help_text="When the gateway confirmed the refund.",
+    )
 
     class Meta:
         ordering = ("-created_at",)
@@ -170,8 +189,9 @@ class Payment(models.Model):
                 condition=models.Q(amount_kobo__gte=1),
                 name="payment_amount_positive",
             ),
-            # ``paid_at`` can only be set when the payment is successful or
-            # awaiting review (i.e., Paystack actually charged the customer).
+            # ``paid_at`` can only be set when the payment is successful,
+            # awaiting review, or being/has been refunded (i.e., Paystack
+            # actually charged the customer).
             models.CheckConstraint(
                 condition=(
                     models.Q(paid_at__isnull=True)
@@ -179,6 +199,8 @@ class Payment(models.Model):
                         status__in=[
                             PaymentStatus.SUCCESS,
                             PaymentStatus.REQUIRES_REVIEW,
+                            PaymentStatus.REFUND_PENDING,
+                            PaymentStatus.REFUNDED,
                         ]
                     )
                 ),
