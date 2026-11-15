@@ -103,6 +103,61 @@ def test_initialize_payment_reuses_existing_initialized(mock_init, pending_booki
     assert result["authorization_url"] == "https://paystack.test/pay/existing"
 
 
+@patch("apps.payments.services.paystack_client.initialize_transaction")
+def test_initialize_payment_does_not_duplicate_in_flight_attempt(
+    mock_init, pending_booking
+):
+    Payment.objects.create(
+        booking=pending_booking,
+        paystack_reference="PY-INITIALIZING-123",
+        amount_kobo=200_000,
+        currency="NGN",
+        status=PaymentStatus.INITIALIZING,
+    )
+
+    with pytest.raises(ValidationError, match="already being initialized"):
+        initialize_payment(
+            booking_reference=pending_booking.reference,
+            access_token=pending_booking.access_token,
+        )
+
+    mock_init.assert_not_called()
+    assert Payment.objects.filter(booking=pending_booking).count() == 1
+
+
+@patch("apps.payments.services.paystack_client.initialize_transaction")
+def test_stale_initializing_attempt_is_abandoned(mock_init, pending_booking):
+    """A worker that died mid-initialization must not block checkout forever."""
+    stale = Payment.objects.create(
+        booking=pending_booking,
+        paystack_reference="PY-STALE-123",
+        amount_kobo=200_000,
+        currency="NGN",
+        status=PaymentStatus.INITIALIZING,
+    )
+    Payment.objects.filter(pk=stale.pk).update(
+        created_at=timezone.now() - timedelta(minutes=5)
+    )
+    mock_init.return_value = {
+        "authorization_url": "https://paystack.test/pay/retry",
+        "reference": "PY-RETRY-123",
+        "access_code": "retry",
+    }
+
+    result = initialize_payment(
+        booking_reference=pending_booking.reference,
+        access_token=pending_booking.access_token,
+    )
+
+    mock_init.assert_called_once()
+    stale.refresh_from_db()
+    assert stale.status == PaymentStatus.FAILED
+    assert "did not complete" in stale.gateway_response["error"]
+    assert result["payment_reference"] != stale.paystack_reference
+    assert result["authorization_url"] == "https://paystack.test/pay/retry"
+    assert Payment.objects.filter(booking=pending_booking).count() == 2
+
+
 def test_initialize_payment_invalid_token(pending_booking):
     with pytest.raises(ValidationError) as exc_info:
         initialize_payment(

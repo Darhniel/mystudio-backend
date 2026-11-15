@@ -100,11 +100,28 @@ if (
         "RESEND_API_KEY must be a real Resend API key in production."
     )
 
+# The payment link emailed to guests is built from this value. Leaving the
+# localhost default would send customers to an unreachable page, so production
+# must name the real frontend return page over HTTPS.
+PAYSTACK_CALLBACK_URL = env.str("PAYSTACK_CALLBACK_URL", default="")
+if not PAYSTACK_CALLBACK_URL.startswith("https://"):
+    raise ImproperlyConfigured(
+        "PAYSTACK_CALLBACK_URL must be the https frontend return page in production."
+    )
+
 # In production the frontend origin must be configured explicitly.
 CORS_ALLOW_ALL_ORIGINS = False
 CORS_ALLOWED_ORIGINS = env.list("CORS_ALLOWED_ORIGINS", default=[])
 if not CORS_ALLOWED_ORIGINS:
     raise ImproperlyConfigured("CORS_ALLOWED_ORIGINS must be set in production.")
+
+# Throttle counters must be shared by every worker. With the default locmem
+# cache each process keeps its own budget, so N workers multiply every rate
+# limit and weaken login/booking protection.
+if not CACHE_URL:  # noqa: F405
+    raise ImproperlyConfigured(
+        "CACHE_URL must be set in production (for example redis://host:6379/1)."
+    )
 
 # ---------------------------------------------------------------------------
 # Email (transactional mail is sent through an SMTP provider)

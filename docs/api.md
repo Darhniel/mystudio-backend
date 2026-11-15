@@ -169,6 +169,8 @@ Paginated list of active studios, ordered by name.
       "short_description": "A bright north-facing studio with a white cyclorama.",
       "hourly_rate_kobo": 2500000,
       "capacity": 12,
+      "open_hour": 9,
+      "close_hour": 18,
       "amenities": ["WiFi", "Parking"],
       "primary_image": {
         "id": "0f0f0f0f-0000-0000-0000-000000000000",
@@ -221,6 +223,8 @@ The slug lookup is case-insensitive: `/api/v1/studios/My-Studio/` and
   "description": "A bright north-facing studio with a white cyclorama and parking.",
   "hourly_rate_kobo": 2500000,
   "capacity": 12,
+  "open_hour": 9,
+  "close_hour": 18,
   "amenities": ["WiFi", "Parking"],
   "images": [
     {
@@ -235,10 +239,17 @@ The slug lookup is case-insensitive: `/api/v1/studios/My-Studio/` and
 ```
 
 Images are ordered by `display_order`, then `created_at`, then `id`.
+Ties in `display_order` are allowed; the secondary keys keep the order stable.
 
-All integer fields (`hourly_rate_kobo`, `capacity`) are capped at the maximum
-PostgreSQL integer value (`2,147,483,647`). Requests exceeding this return
-`400` instead of failing at the database.
+`open_hour` and `close_hour` are the studio's bookable window in the platform
+timezone (`Africa/Lagos`), and close is exclusive. Both default to `9` and `18`.
+Availability, booking validation and the maximum booking duration all follow
+these values, so a studio open `10`–`16` caps bookings at six hours and the
+latest start time is `15:00`.
+
+`hourly_rate_kobo` and `capacity` are capped at the maximum PostgreSQL integer
+value (`2,147,483,647`). Requests exceeding this return `400` instead of failing
+at the database.
 
 ### `GET /api/v1/equipment/` — public
 
@@ -325,6 +336,8 @@ Filters:
       "description": "A bright north-facing studio.",
       "hourly_rate_kobo": 2500000,
       "capacity": 12,
+      "open_hour": 9,
+      "close_hour": 18,
       "amenities": ["WiFi", "Parking"],
       "is_active": true,
       "images": [],
@@ -344,6 +357,8 @@ Filters:
   "description": "A bright north-facing studio.",
   "hourly_rate_kobo": 2500000,
   "capacity": 12,
+  "open_hour": 9,
+  "close_hour": 18,
   "amenities": ["WiFi", "Parking"]
 }
 ```
@@ -351,12 +366,17 @@ Filters:
 `slug` is optional; a blank or omitted slug is generated from the name with
 `-2`, `-3`, ... suffixes on collision. An explicit duplicate slug returns `400`.
 
+`open_hour` (0–23) and `close_hour` (1–23) are optional and default to `9` and
+`18`. `close_hour` must be later than `open_hour`; otherwise the request returns
+`400`.
+
 **201 Created** with the administrative representation above.
 
 Validation rejects:
 
 - a missing name;
 - `hourly_rate_kobo` or `capacity` below `1` (zero and negative values);
+- `close_hour` less than or equal to `open_hour`;
 - amenities that are not a list of non-empty strings.
 
 ### `GET /api/v1/admin/studios/{id}/` — owner/manager/staff
@@ -367,7 +387,9 @@ Returns one studio, active or inactive, with its ordered images.
 
 Accepts any subset of the create fields. `is_active` may be set directly, but
 `DELETE` is the supported way to deactivate a studio. A duplicate slug returns
-`400`; sending `"slug": ""` regenerates it from the current name.
+`400`; sending `"slug": ""` regenerates it from the current name. When changing
+only one of `open_hour`/`close_hour`, the pair is validated against the stored
+value, so the resulting window must still have close after open.
 
 ### `DELETE /api/v1/admin/studios/{id}/` — owner/manager
 
@@ -536,7 +558,9 @@ is ignored, and the guest proves ownership with the booking's access token.
 
 ### `GET /api/v1/bookings/studios/{slug}/availability/` — public
 
-Query: `date=YYYY-MM-DD` (required) and `duration_hours=1..9` (default `1`).
+Query: `date=YYYY-MM-DD` (required) and `duration_hours` (default `1`).
+`duration_hours` must fit the studio's window: at least `1` and at most the
+smaller of `9` and `close_hour - open_hour`.
 
 ```json
 {
@@ -550,8 +574,11 @@ Query: `date=YYYY-MM-DD` (required) and `duration_hours=1..9` (default `1`).
 ```
 
 A slot is unavailable when a confirmed booking, an unexpired pending hold, or a
-blocked slot overlaps it. Operating hours are fixed at 09:00–18:00 in the
-current timezone.
+blocked slot overlaps it. Candidate slots run from `open_hour` until the last
+start that still ends by `close_hour`, in the studio's configured hours
+(default `09:00`–`18:00`, platform timezone). Occupied slots are included with
+`"available": false`; slots that cannot fit the requested duration are omitted,
+and for today every slot whose start time has already passed is omitted too.
 
 ### `POST /api/v1/bookings/` — public
 
@@ -594,8 +621,10 @@ request. Creation is rate limited per IP (`BOOKING_CREATE_THROTTLE`).
 
 ### `GET /api/v1/bookings/{reference}/` — guest token
 
-Send `X-Booking-Token: <access_token>`. The legacy `?token=` query parameter
-still works but is deprecated. Missing or wrong tokens return `403`.
+Send `X-Booking-Token: <access_token>`. This header is the **only** accepted
+form; `?token=` and `?booking_access_token=` are rejected because URLs leak into
+access logs, browser history and `Referer` headers. Missing or wrong tokens
+return `403`. CORS preflights allow the header via `CORS_ALLOW_HEADERS`.
 
 ### Administrative bookings
 
@@ -628,7 +657,10 @@ rather than marked failed, because the customer may already have been charged.
 
 Returns `payment_reference`, `authorization_url`, `access_code`,
 `booking_reference`, `amount_kobo` and `currency`. Repeated calls reuse a valid
-initialized attempt instead of creating duplicate charges.
+initialized attempt instead of creating duplicate charges. While an attempt is
+still in flight the endpoint returns `400`; an attempt abandoned by a crashed
+worker is superseded automatically after two minutes, so the guest is not locked
+out until the hold expires.
 
 ### `POST /api/v1/payments/verify/` — guest token
 
@@ -669,6 +701,68 @@ processing failures return `500` so Paystack retries.
 Refunds are only allowed for `success` or `requires_review` payments. The row
 moves to `refund_pending` while Paystack is called, then `refunded` with the
 gateway reference and timestamp.
+
+## Dashboard
+
+Administrative reporting over data owned by bookings, payments and studios.
+Both endpoints require a Bearer token for an `owner`, `manager` or `staff`
+account; anonymous requests return `401` and non-administrative accounts `403`.
+
+Both accept optional `start_date` and `end_date` (`YYYY-MM-DD`, inclusive). The
+default is the last 30 days ending today. `end_date` before `start_date`, or a
+malformed date, returns `400`.
+
+### `GET /api/v1/dashboard/summary/` — owner/manager/staff
+
+```json
+{
+  "period": {"start_date": "2026-10-16", "end_date": "2026-11-14"},
+  "bookings": {
+    "total": 42,
+    "pending_payment": 3,
+    "confirmed": 12,
+    "completed": 20,
+    "cancelled": 5,
+    "expired": 2
+  },
+  "revenue": {
+    "gross_kobo": 12500000,
+    "refunded_kobo": 500000,
+    "net_kobo": 12000000,
+    "currency": "NGN"
+  },
+  "operations": {
+    "payments_awaiting_review": 1,
+    "active_studios": 4,
+    "blocked_slots": 2
+  }
+}
+```
+
+Booking counts cover rows **created** in the period. Revenue counts payments
+that were actually charged (`success`, `requires_review`, `refund_pending`,
+`refunded`) with `paid_at` in the period; refunds are summed separately by
+`refunded_at`, and `net_kobo = gross_kobo - refunded_kobo`.
+
+### `GET /api/v1/dashboard/revenue/` — owner/manager/staff
+
+Optional `group_by` is `day` (default) or `month`; anything else returns `400`.
+
+```json
+{
+  "period": {"start_date": "2026-10-16", "end_date": "2026-11-14"},
+  "group_by": "day",
+  "currency": "NGN",
+  "results": [
+    {"period": "2026-11-13", "gross_kobo": 200000, "refunded_kobo": 0, "net_kobo": 200000},
+    {"period": "2026-11-14", "gross_kobo": 350000, "refunded_kobo": 40000, "net_kobo": 310000}
+  ]
+}
+```
+
+Only periods with activity appear. `refunded_kobo` is attributed to the period
+when the refund completed, so a refund can appear in a later bucket than the
+original charge.
 
 ## Pagination and filtering
 

@@ -1,7 +1,7 @@
 """API endpoint tests for bookings."""
 
 import pytest
-from datetime import timedelta
+from datetime import datetime, time, timedelta
 
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -71,6 +71,27 @@ def test_public_availability_returns_slots(studio, tomorrow, api_client):
     assert response.data["slots"][0]["start_time"] == "09:00"
     assert response.data["slots"][0]["end_time"] == "11:00"
     assert response.data["slots"][0]["available"] is True
+
+
+def test_public_availability_omits_slots_that_already_started(
+    studio, api_client, monkeypatch
+):
+    today = timezone.localdate()
+    fixed_now = timezone.make_aware(datetime.combine(today, time(12, 30)))
+    monkeypatch.setattr(
+        "apps.bookings.selectors.timezone.now", lambda: fixed_now
+    )
+
+    response = api_client.get(
+        f"/api/v1/bookings/studios/{studio.slug}/availability/",
+        {"date": today.isoformat(), "duration_hours": 1},
+    )
+
+    assert response.status_code == 200
+    starts = [slot["start_time"] for slot in response.data["slots"]]
+    assert "12:00" not in starts
+    assert starts[0] == "13:00"
+    assert starts[-1] == "17:00"
 
 
 def test_public_availability_marks_booked_slots_unavailable(

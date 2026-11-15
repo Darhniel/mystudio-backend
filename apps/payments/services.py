@@ -32,6 +32,11 @@ from apps.notifications.services import queue_email_task
 
 logger = logging.getLogger("mystudio.payments")
 
+#: A worker that crashes between creating an ``INITIALIZING`` payment and
+#: calling Paystack would otherwise block every retry for that booking. After
+#: this grace period the attempt is treated as abandoned and may be replaced.
+INITIALIZING_GRACE_SECONDS = 120
+
 
 def initialize_payment(*, booking_reference: str, access_token: str) -> dict:
     """Initialize a Paystack transaction for a pending booking.
@@ -78,16 +83,43 @@ def initialize_payment(*, booking_reference: str, access_token: str) -> dict:
             )
 
         # STEP 2: Duplicate initialization protection
-        # Reuse existing valid initialized attempt if available
-        existing_payment = (
-            booking.payments.filter(
-                status__in=[PaymentStatus.INITIALIZING, PaymentStatus.INITIALIZED]
+        # A very recent INITIALIZING row means another request is mid-flight.
+        in_flight = (
+            booking.payments.filter(status=PaymentStatus.INITIALIZING)
+            .order_by("-created_at")
+            .first()
+        )
+        if in_flight:
+            age_seconds = (now - in_flight.created_at).total_seconds()
+            if age_seconds < INITIALIZING_GRACE_SECONDS:
+                raise ValidationError(
+                    {
+                        "payment": (
+                            "A payment attempt is already being initialized. "
+                            "Please try again shortly."
+                        )
+                    }
+                )
+
+            # The worker died before hearing back from Paystack; release the
+            # booking so the guest can retry instead of being locked out until
+            # the hold expires.
+            in_flight.status = PaymentStatus.FAILED
+            in_flight.gateway_response = {
+                "error": "Initialization did not complete in time."
+            }
+            in_flight.save(
+                update_fields=["status", "gateway_response", "updated_at"]
             )
+
+        # Reuse the most recent initialized attempt if one is still valid.
+        existing_payment = (
+            booking.payments.filter(status=PaymentStatus.INITIALIZED)
             .order_by("-created_at")
             .first()
         )
 
-        if existing_payment and existing_payment.status == PaymentStatus.INITIALIZED:
+        if existing_payment:
             return {
                 "payment_reference": existing_payment.paystack_reference,
                 "authorization_url": existing_payment.gateway_response.get(
@@ -291,15 +323,12 @@ def verify_and_process_payment(*, reference: str, access_token: str) -> dict:
 
     # STEP 4: Database transaction with row-level locking
     with transaction.atomic():
-        # Lock both records to prevent concurrent webhook/callback race conditions
-        locked_payment = (
-            Payment.objects.select_for_update()
-            .select_related("booking")
-            .filter(id=payment.id)
-            .first()
-        )
+        # Lock booking before payment, matching the cancellation service order.
         locked_booking = (
             Booking.objects.select_for_update().filter(id=payment.booking_id).first()
+        )
+        locked_payment = (
+            Payment.objects.select_for_update().filter(id=payment.id).first()
         )
 
         if not locked_payment or not locked_booking:
@@ -549,7 +578,6 @@ def refund_payment(*, payment: Payment, reason: str = "", requested_by=None) -> 
     with transaction.atomic():
         locked_payment = (
             Payment.objects.select_for_update()
-            .select_related("booking")
             .filter(id=payment.id)
             .first()
         )

@@ -36,12 +36,13 @@ def _active_booking_filter(now, *, prefix: str = ""):
 def get_studio_availability_slots(
     *, studio: Studio, date: date, duration_hours: int = 1
 ) -> list[dict]:
-    """Return every candidate slot for a date with its availability.
+    """Return every remaining candidate slot for a date with its availability.
 
     Each entry is ``{"start_time": "HH:MM", "end_time": "HH:MM",
     "available": bool}``. Slots that do not fit inside the studio's operating
-    hours are omitted entirely; slots that fit but are occupied are returned
-    with ``available=False`` so the frontend can show them greyed out.
+    hours, and slots that have already started, are omitted entirely; slots
+    that fit but are occupied are returned with ``available=False`` so the
+    frontend can show them greyed out.
     """
     if duration_hours < 1 or duration_hours > MAX_BOOKING_DURATION_HOURS:
         return []
@@ -80,6 +81,10 @@ def get_studio_availability_slots(
         slot_start = timezone.make_aware(
             datetime.combine(date, time(hour, 0)), tz
         )
+        # A slot that has already begun cannot be booked. Filtering here keeps
+        # every client (not just the current frontend) honest.
+        if slot_start <= now:
+            continue
         slot_end = slot_start + timedelta(hours=duration_hours)
         has_conflict = any(
             busy_start < slot_end and busy_end > slot_start
@@ -127,31 +132,6 @@ def get_overlapping_bookings(
         start_time__lt=end_time,
         end_time__gt=start_time,
     ).filter(_active_booking_filter(now))
-    if exclude_booking_id is not None:
-        overlapping_bookings = overlapping_bookings.exclude(id=exclude_booking_id)
-    return overlapping_bookings
-
-
-def get_overlapping_bookings(
-    *, studio: Studio, start_time: datetime, end_time: datetime, exclude_booking_id=None
-):
-    """Return bookings that overlap with the given time range.
-
-    Only considers bookings that hold inventory: confirmed or unexpired pending.
-    Uses the overlap condition: new_start < existing_end AND new_end > existing_start.
-    """
-    now = timezone.now()
-    overlapping_bookings = Booking.objects.filter(
-        studio=studio,
-        start_time__lt=end_time,
-        end_time__gt=start_time,
-    ).filter(
-        models.Q(status=BookingStatus.CONFIRMED)
-        | models.Q(
-            status=BookingStatus.PENDING_PAYMENT,
-            payment_hold_expires_at__gt=now,
-        )
-    )
     if exclude_booking_id is not None:
         overlapping_bookings = overlapping_bookings.exclude(id=exclude_booking_id)
     return overlapping_bookings

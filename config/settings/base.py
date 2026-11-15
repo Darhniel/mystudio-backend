@@ -19,6 +19,7 @@ from email.utils import parseaddr
 from pathlib import Path
 
 import environ
+from corsheaders.defaults import default_headers
 
 from .database import POSTGRES_ENGINE, database_config
 
@@ -321,6 +322,9 @@ SPECTACULAR_SETTINGS = {
 # ---------------------------------------------------------------------------
 CORS_ALLOWED_ORIGINS = env.list("CORS_ALLOWED_ORIGINS", default=[])
 CORS_ALLOW_ALL_ORIGINS = env.bool("CORS_ALLOW_ALL_ORIGINS", default=False)
+# Guest bookings are authorised by ``X-Booking-Token``; browsers must be allowed
+# to send it on cross-origin preflighted requests (see docs/api.md).
+CORS_ALLOW_HEADERS = (*default_headers, "x-booking-token")
 # Authentication is a bearer token in a header, not a cookie, so browsers must
 # not send credentials with cross-origin requests.
 CORS_ALLOW_CREDENTIALS = False

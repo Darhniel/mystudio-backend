@@ -4,7 +4,7 @@ Tests cover all business rules: operating hours, duration limits, overlap detect
 expired pending bookings, blocked slots, and duration-aware availability.
 """
 
-from datetime import timedelta
+from datetime import datetime, time, timedelta
 
 import pytest
 from django.core.exceptions import ValidationError
@@ -582,4 +582,33 @@ def test_duration_cannot_exceed_a_studios_custom_window(studio, tomorrow):
         )
 
     assert "end_time" in exc_info.value.message_dict
+
+
+# ---------------------------------------------------------------------------
+# Slots that have already started
+# ---------------------------------------------------------------------------
+def test_slots_that_already_started_are_omitted(studio, monkeypatch):
+    today = timezone.localdate()
+    fixed_now = timezone.make_aware(datetime.combine(today, time(12, 30)))
+    monkeypatch.setattr(
+        "apps.bookings.selectors.timezone.now", lambda: fixed_now
+    )
+
+    slots = get_studio_availability_slots(
+        studio=studio, date=today, duration_hours=1
+    )
+    starts = [slot["start_time"] for slot in slots]
+
+    assert "12:00" not in starts
+    assert starts[0] == "13:00"
+    assert starts[-1] == "17:00"
+
+
+def test_future_dates_keep_the_full_day(studio, tomorrow):
+    slots = get_studio_availability_slots(
+        studio=studio, date=tomorrow, duration_hours=1
+    )
+
+    assert slots[0]["start_time"] == "09:00"
+    assert slots[-1]["start_time"] == "17:00"
 

@@ -5,8 +5,8 @@
 API for **MyStudio**, a studio and equipment rental booking platform with
 online payments through Paystack.
 
-**Current state:** accounts, studios, equipment, bookings, payments and email
-notifications are implemented. The dashboard app is still scaffolding.
+**Current state:** accounts, studios, equipment, bookings, payments, email
+notifications and the administrative dashboard are implemented.
 
 Customers book as guests and never receive an account. The custom user model is
 for platform staff only (`owner`, `manager`, `staff`).
@@ -96,8 +96,9 @@ mystudio-backend/
 
 The business apps share the same internal layout: `models.py`, `services.py`,
 `selectors.py`, `admin.py`, `api/`, `migrations/` and `tests/`. `accounts`,
-`studios`, `equipment`, `bookings`, `payments` and `notifications` are
-implemented; `dashboard` is scaffolding.
+`studios`, `equipment`, `bookings`, `payments`, `notifications` and `dashboard`
+are implemented. `dashboard` owns no tables: its selectors aggregate the other
+apps' data and it appears in the API under `/api/v1/dashboard/`.
 
 ## Local setup
 
@@ -304,9 +305,9 @@ Full reference: [docs/api.md](docs/api.md#administrative-catalogue).
 
 Customers book as guests and never authenticate. Creating a booking returns a
 booking reference **and** a high-entropy `access_token`. Send that token as the
-`X-Booking-Token` header for later reads and payments. Query-string forms
-(`?token=`, `?booking_access_token=`) are still accepted for old links but are
-deprecated because URLs leak into logs and referrers.
+`X-Booking-Token` header for later reads and payments. This is the only accepted
+form: query-string variants (`?token=`, `?booking_access_token=`) are rejected
+because URLs leak into logs, browser history and `Referer` headers.
 
 | Method | Path | Auth | Description |
 |---|---|---|---|
@@ -325,9 +326,14 @@ deprecated because URLs leak into logs and referrers.
 | GET | `/api/v1/payments/admin/` | staff | List payments (filter by status/reference) |
 | GET | `/api/v1/payments/admin/{id}/` | staff | Payment detail |
 | POST | `/api/v1/payments/admin/{id}/refund/` | owner/manager | Refund a successful or under-review payment |
+| GET | `/api/v1/dashboard/summary/` | staff | Booking, revenue and operations totals for a date range |
+| GET | `/api/v1/dashboard/revenue/` | staff | Revenue grouped by day or month |
 
 A booking is held for ten minutes. Unpaid holds are released by
-`python manage.py expire_pending_bookings`. Payments stranded by a closed
+`python manage.py expire_pending_bookings`. Confirmed bookings whose session has
+ended are moved to `completed` by `python manage.py complete_past_bookings`.
+Run both on a schedule (for example every minute for expiry and every five
+minutes for completion); they are idempotent. Payments stranded by a closed
 browser or missed webhook are re-verified with
 `python manage.py reconcile_payments`.
 
@@ -380,8 +386,9 @@ See `.env.example` for the full, commented list. Core variables:
 | `EMAIL_HOST`, `EMAIL_PORT`, `EMAIL_HOST_USER`, `EMAIL_HOST_PASSWORD` | empty | production SMTP |
 | `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET` | empty | **required in production**; studio/equipment image hosting |
 | `IMAGE_UPLOAD_MAX_BYTES` | `5242880` | maximum accepted image size (5 MB) |
-| `PAYSTACK_PUBLIC_KEY`, `PAYSTACK_SECRET_KEY`, `PAYSTACK_WEBHOOK_SECRET` | test placeholders | **required in production**; webhook secret falls back to the secret key |
-| `PAYSTACK_CALLBACK_URL` | `http://localhost:3000/payment/callback` | frontend return URL; reference + guest token are appended |
+| `PAYSTACK_SECRET_KEY` (`PAYSTACK_PUBLIC_KEY`, `PAYSTACK_WEBHOOK_SECRET` optional) | test placeholders | **required in production**; copy them from the Paystack dashboard under **Settings → API Keys & Webhooks** (`sk_test_` locally, `sk_live_` live). The secret key is required by this backend and verifies webhooks; the public key is used by the frontend; the webhook secret falls back to the secret key |
+| `PAYSTACK_CALLBACK_URL` | `http://localhost:3000/payment/callback` | frontend return URL; reference + guest token are appended. Production must set this to an `https://` URL |
+| `PAYSTACK_ENVIRONMENT` | `test` | informational label for deployments (`test`/`live`) |
 | `RESEND_API_KEY` | test placeholder | **required in production**; transactional email |
 | `MYSTUDIO_OPERATIONS_EMAIL` | `operations@mystudio.ng` | receives new-booking and review alerts |
 | `EMAIL_OUTBOX_PROCESSING_TIMEOUT_MINUTES` | `15` | recover emails abandoned by a dead worker |

@@ -1047,7 +1047,7 @@ paths:
         name: duration_hours
         schema:
           type: integer
-        description: Integer between 1 and 9
+        description: Integer between 1 and the studio's maximum (up to 9)
       - in: path
         name: slug
         schema:
@@ -1273,16 +1273,16 @@ paths:
     get:
       operationId: bookings_retrieve
       parameters:
+      - in: header
+        name: X-Booking-Token
+        schema:
+          type: string
+        description: High-entropy booking access token.
+        required: true
       - in: path
         name: reference
         schema:
           type: string
-        required: true
-      - in: query
-        name: token
-        schema:
-          type: string
-        description: High-entropy access token
         required: true
       tags:
       - bookings
@@ -1312,7 +1312,6 @@ paths:
               $ref: '#/components/schemas/PaymentInitializeRequest'
         required: true
       security:
-      - jwtAuth: []
       - {}
       responses:
         '201':
@@ -1340,7 +1339,6 @@ paths:
               $ref: '#/components/schemas/PaymentVerifyRequest'
         required: true
       security:
-      - jwtAuth: []
       - {}
       responses:
         '201':
@@ -1354,11 +1352,11 @@ paths:
       operationId: payments_status_retrieve
       description: Retrieve the status of a payment and its associated booking.
       parameters:
-      - in: query
-        name: booking_access_token
+      - in: header
+        name: X-Booking-Token
         schema:
           type: string
-        description: Secure access token for the booking
+        description: High-entropy booking access token.
         required: true
       - in: path
         name: reference
@@ -1368,7 +1366,6 @@ paths:
       tags:
       - Payments - Public
       security:
-      - jwtAuth: []
       - {}
       responses:
         '200':
@@ -1398,7 +1395,6 @@ paths:
               type: object
               additionalProperties: {}
       security:
-      - jwtAuth: []
       - {}
       responses:
         '200':
@@ -1476,6 +1472,8 @@ paths:
           - ongoing
           - pending
           - processing
+          - refund_pending
+          - refunded
           - requires_review
           - reversed
           - success
@@ -1486,6 +1484,8 @@ paths:
           * `failed` - Failed
           * `abandoned` - Abandoned
           * `requires_review` - Requires review
+          * `refund_pending` - Refund pending
+          * `refunded` - Refunded
           * `pending` - Pending
           * `ongoing` - Ongoing
           * `processing` - Processing
@@ -1522,6 +1522,107 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/AdminPayment'
+          description: ''
+  /api/v1/payments/admin/{payment_id}/refund/:
+    post:
+      operationId: payments_admin_refund_create
+      description: Refund a charged payment (the resolution for REQUIRES_REVIEW rows).
+      parameters:
+      - in: path
+        name: payment_id
+        schema:
+          type: string
+          format: uuid
+        required: true
+      tags:
+      - Payments - Admin
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PaymentRefundRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/PaymentRefundRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/PaymentRefundRequest'
+      security:
+      - jwtAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaymentRefund'
+          description: ''
+  /api/v1/dashboard/summary/:
+    get:
+      operationId: dashboard_summary_retrieve
+      description: Headline bookings, revenue and operations metrics.
+      summary: Dashboard summary
+      parameters:
+      - in: query
+        name: end_date
+        schema:
+          type: string
+          format: date
+        description: Inclusive end date (YYYY-MM-DD). Defaults to today.
+      - in: query
+        name: start_date
+        schema:
+          type: string
+          format: date
+        description: Inclusive start date (YYYY-MM-DD). Defaults to 30 days ago.
+      tags:
+      - Dashboard
+      security:
+      - jwtAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: {}
+          description: ''
+  /api/v1/dashboard/revenue/:
+    get:
+      operationId: dashboard_revenue_retrieve
+      description: Charged and refunded revenue grouped by day or month.
+      summary: Revenue over time
+      parameters:
+      - in: query
+        name: end_date
+        schema:
+          type: string
+          format: date
+        description: Inclusive end date (YYYY-MM-DD). Defaults to today.
+      - in: query
+        name: group_by
+        schema:
+          type: string
+          enum:
+          - day
+          - month
+        description: Group results by 'day' (default) or 'month'.
+      - in: query
+        name: start_date
+        schema:
+          type: string
+          format: date
+        description: Inclusive start date (YYYY-MM-DD). Defaults to 30 days ago.
+      tags:
+      - Dashboard
+      security:
+      - jwtAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: {}
           description: ''
 components:
   schemas:
@@ -1598,6 +1699,22 @@ components:
           format: date-time
           readOnly: true
           description: When the customer accepted the terms. No refunds, no self-cancellation.
+        cancellation_reason:
+          type: string
+          readOnly: true
+          description: Reason supplied by the administrator who cancelled the booking.
+        cancelled_by:
+          type: string
+          format: uuid
+          readOnly: true
+          nullable: true
+          description: Administrator who cancelled the booking.
+        cancelled_at:
+          type: string
+          format: date-time
+          readOnly: true
+          nullable: true
+          description: When the booking was cancelled.
         created_at:
           type: string
           format: date-time
@@ -1607,6 +1724,9 @@ components:
           format: date-time
           readOnly: true
       required:
+      - cancellation_reason
+      - cancelled_at
+      - cancelled_by
       - created_at
       - customer_email
       - customer_full_name
@@ -1697,6 +1817,20 @@ components:
           readOnly: true
           description: Why this payment requires manual review. Empty when status
             is not REQUIRES_REVIEW.
+        refund_reason:
+          type: string
+          readOnly: true
+          description: Why the payment was refunded (or requested to be refunded).
+        refund_reference:
+          type: string
+          readOnly: true
+          description: Reference/id returned by the gateway for the refund.
+        refunded_at:
+          type: string
+          format: date-time
+          readOnly: true
+          nullable: true
+          description: When the gateway confirmed the refund.
         created_at:
           type: string
           format: date-time
@@ -1717,6 +1851,9 @@ components:
       - payment_channel
       - paystack_reference
       - paystack_transaction_id
+      - refund_reason
+      - refund_reference
+      - refunded_at
       - review_reason
       - status
       - verified_at
@@ -1728,6 +1865,8 @@ components:
       - failed
       - abandoned
       - requires_review
+      - refund_pending
+      - refunded
       - pending
       - ongoing
       - processing
@@ -1740,6 +1879,8 @@ components:
         * `failed` - Failed
         * `abandoned` - Abandoned
         * `requires_review` - Requires review
+        * `refund_pending` - Refund pending
+        * `refunded` - Refunded
         * `pending` - Pending
         * `ongoing` - Ongoing
         * `processing` - Processing
@@ -1889,6 +2030,12 @@ components:
       properties:
         booking_reference:
           type: string
+        access_token:
+          type: string
+          readOnly: true
+          description: High-entropy guest token. Store it client-side and send it
+            as the X-Booking-Token header (or booking_access_token in request bodies)
+            for retrieval and payment.
         status:
           type: string
         expires_at:
@@ -1909,6 +2056,7 @@ components:
           type: boolean
           readOnly: true
       required:
+      - access_token
       - booking_reference
       - duration_hours
       - equipment_amount_kobo
@@ -2391,6 +2539,16 @@ components:
           type: integer
           maximum: 2147483647
           minimum: 1
+        open_hour:
+          type: integer
+          maximum: 23
+          minimum: 0
+          description: Hour of the day (0-23) when the studio opens for bookings.
+        close_hour:
+          type: integer
+          maximum: 23
+          minimum: 1
+          description: Hour of the day (1-23) when the studio closes for bookings.
         amenities:
           description: List of amenity names, for example ["WiFi", "Parking"].
         is_active:
@@ -2435,6 +2593,22 @@ components:
       required:
       - booking_access_token
       - booking_reference
+    PaymentRefund:
+      type: object
+      description: Administrative refund request for a charged payment.
+      properties:
+        reason:
+          type: string
+          default: ''
+          maxLength: 255
+    PaymentRefundRequest:
+      type: object
+      description: Administrative refund request for a charged payment.
+      properties:
+        reason:
+          type: string
+          default: ''
+          maxLength: 255
     PaymentStatus:
       type: object
       description: Public-facing payment status, excluding internal gateway details.
@@ -2535,6 +2709,16 @@ components:
           type: integer
           maximum: 2147483647
           minimum: 1
+        open_hour:
+          type: integer
+          maximum: 23
+          minimum: 0
+          description: Hour of the day (0-23) when the studio opens for bookings.
+        close_hour:
+          type: integer
+          maximum: 23
+          minimum: 1
+          description: Hour of the day (1-23) when the studio closes for bookings.
         amenities:
           description: List of amenity names, for example ["WiFi", "Parking"].
         is_active:
@@ -2585,6 +2769,16 @@ components:
           type: integer
           maximum: 2147483647
           minimum: 1
+        open_hour:
+          type: integer
+          maximum: 23
+          minimum: 0
+          description: Hour of the day (0-23) when the studio opens for bookings.
+        close_hour:
+          type: integer
+          maximum: 23
+          minimum: 1
+          description: Hour of the day (1-23) when the studio closes for bookings.
         amenities:
           description: List of amenity names, for example ["WiFi", "Parking"].
         is_active:
@@ -2621,6 +2815,14 @@ components:
           type: integer
           readOnly: true
           description: Maximum number of people allowed in the studio.
+        open_hour:
+          type: integer
+          readOnly: true
+          description: Hour of the day (0-23) when the studio opens for bookings.
+        close_hour:
+          type: integer
+          readOnly: true
+          description: Hour of the day (1-23) when the studio closes for bookings.
         amenities:
           readOnly: true
           description: List of amenity names, for example ["WiFi", "Parking"].
@@ -2636,12 +2838,14 @@ components:
       required:
       - amenities
       - capacity
+      - close_hour
       - created_at
       - description
       - hourly_rate_kobo
       - id
       - images
       - name
+      - open_hour
       - slug
     StudioImage:
       type: object
@@ -2727,6 +2931,14 @@ components:
           type: integer
           readOnly: true
           description: Maximum number of people allowed in the studio.
+        open_hour:
+          type: integer
+          readOnly: true
+          description: Hour of the day (0-23) when the studio opens for bookings.
+        close_hour:
+          type: integer
+          readOnly: true
+          description: Hour of the day (1-23) when the studio closes for bookings.
         amenities:
           readOnly: true
           description: List of amenity names, for example ["WiFi", "Parking"].
@@ -2741,10 +2953,12 @@ components:
       required:
       - amenities
       - capacity
+      - close_hour
       - hourly_rate_kobo
       - id
       - image_count
       - name
+      - open_hour
       - primary_image
       - short_description
       - slug

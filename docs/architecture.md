@@ -39,7 +39,7 @@ Rules of thumb:
 | `equipment` | models + images | Global `Equipment` catalogue: kobo fixed booking price, shared stock, Cloudinary image upload/replace, deactivation. |
 | `bookings` | built | Booking lifecycle, availability, price snapshots, payment holds, expiry sweep, cancellations. |
 | `payments` | built | Paystack adapter, payment ledger, webhooks, review queue, refunds, reconciliation. |
-| `dashboard` | scaffolded | Admin analytics endpoints over other apps' data. |
+| `dashboard` | built | Admin analytics endpoints (summary and revenue series) over other apps' data. No tables. |
 | `notifications` | built | Transactional email outbox, Resend adapter, retry/backoff, dead-lettering. |
 
 Dependency direction: business apps may import from `common`; `common` never
