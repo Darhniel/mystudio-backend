@@ -166,3 +166,12 @@ LOGGING["loggers"]["django"]["level"] = LOG_LEVEL  # noqa: F405
 # Production logs include the process id (useful when several workers share a
 # log stream). The ``redact_secrets`` filter is inherited from ``base.py``.
 LOGGING["handlers"]["console"]["formatter"] = "verbose"  # noqa: F405
+
+# ---------------------------------------------------------------------------
+# Django REST Framework (Production Overrides)
+# ---------------------------------------------------------------------------
+# Force JSON-only responses in production. This prevents the Browsable API
+# from rendering, which avoids staticfiles manifest errors and improves security.
+REST_FRAMEWORK["DEFAULT_RENDERER_CLASSES"] = [
+    "rest_framework.renderers.JSONRenderer",
+]
