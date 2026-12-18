@@ -1,17 +1,31 @@
 """One-off demo seed for local frontend verification.
 
-Creates a small, clearly-demo catalogue. Safe to re-run: rows are matched by
-their unique slug/name and reused.
+Creates a small, clearly-demo catalogue and deactivates every other studio so
+the demo row is the only active one. Safe to re-run: rows are matched by their
+unique slug/name and updated in place.
+
+Run from the repository root with the development settings::
+
+    python seed_demo_catalogue.py
 """
 
-from apps.equipment.models import Equipment
-from apps.studios.models import Studio, StudioImage
+import os
 
+import django
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings.development")
+django.setup()
+
+from django.db import transaction  # noqa: E402
+
+from apps.equipment.models import Equipment  # noqa: E402
+from apps.studios.models import Studio, StudioImage  # noqa: E402
+from apps.studios.services import deactivate_studio  # noqa: E402
 
 STUDIOS = [
     {
         "name": "My Studio - Surulere",
-        "slug": "the-loft-studio",
+        "slug": "my-studio-surulere",
         "description": (
             "A sun-drenched industrial loft in the heart of Victoria Island. "
             "Floor-to-ceiling north-facing windows, exposed brick and a warm "
@@ -21,8 +35,8 @@ STUDIOS = [
             "fully stocked kitchenette, so a full-day shoot runs without "
             "leaving the building."
         ),
-        "hourly_rate_kobo": 4500000,
-        "capacity": 15,
+        "hourly_rate_kobo": 1500000,
+        "capacity": 2,
         "amenities": [
             "Floor-to-ceiling windows",
             "Client lounge",
@@ -132,50 +146,82 @@ EQUIPMENT = [
 
 def run():
     created_studios = 0
+    updated_studios = 0
     created_images = 0
+    updated_images = 0
+    deactivated_studios = 0
     created_equipment = 0
+    updated_equipment = 0
 
-    for data in STUDIOS:
-        images = data.pop("images")
-        studio, was_created = Studio.objects.get_or_create(
-            slug=data["slug"],
-            defaults={
-                "name": data["name"],
-                "description": data["description"],
-                "hourly_rate_kobo": data["hourly_rate_kobo"],
-                "capacity": data["capacity"],
-                "amenities": data["amenities"],
-                "is_active": True,
-            },
-        )
-        if was_created:
-            created_studios += 1
+    seed_slugs = {data["slug"] for data in STUDIOS}
 
-        for index, (url, alt) in enumerate(images):
-            _, image_created = StudioImage.objects.get_or_create(
-                cloudinary_public_id=f"demo/{data['slug']}-{index}",
+    with transaction.atomic():
+        for data in STUDIOS:
+            images = data["images"]
+            studio, was_created = Studio.objects.update_or_create(
+                slug=data["slug"],
                 defaults={
-                    "studio": studio,
-                    "image_url": url,
-                    "alt_text": alt,
-                    "display_order": index,
+                    "name": data["name"],
+                    "description": data["description"],
+                    "hourly_rate_kobo": data["hourly_rate_kobo"],
+                    "capacity": data["capacity"],
+                    "amenities": data["amenities"],
+                    "is_active": True,
                 },
             )
-            if image_created:
-                created_images += 1
+            if was_created:
+                created_studios += 1
+            else:
+                updated_studios += 1
 
-    for data in EQUIPMENT:
-        _, was_created = Equipment.objects.get_or_create(
-            name=data["name"],
-            defaults=data,
-        )
-        if was_created:
-            created_equipment += 1
+            # Never re-add the Unsplash placeholders once real photos have
+            # been uploaded; the seed may be re-run after a photographer
+            # delivery.
+            if not studio.images.exists():
+                for index, (url, alt) in enumerate(images):
+                    _, image_created = StudioImage.objects.update_or_create(
+                        cloudinary_public_id=f"demo/{data['slug']}-{index}",
+                        defaults={
+                            "studio": studio,
+                            "image_url": url,
+                            "alt_text": alt,
+                            "display_order": index,
+                        },
+                    )
+                    if image_created:
+                        created_images += 1
+                    else:
+                        updated_images += 1
+
+
+        # The demo catalogue is meant to be the only studio customers can see.
+        # Deactivate rather than delete so any existing bookings and images keep
+        # valid references; the public catalogue already hides inactive rows.
+        for stale_studio in Studio.objects.exclude(slug__in=seed_slugs).filter(
+            is_active=True
+        ):
+            deactivate_studio(studio=stale_studio)
+            deactivated_studios += 1
+
+        for data in EQUIPMENT:
+            defaults = {key: value for key, value in data.items() if key != "name"}
+            defaults["is_active"] = True
+            _, was_created = Equipment.objects.update_or_create(
+                name=data["name"],
+                defaults=defaults,
+            )
+            if was_created:
+                created_equipment += 1
+            else:
+                updated_equipment += 1
 
     print(
-        f"Seeded {created_studios} studios, {created_images} images and "
-        f"{created_equipment} equipment items."
+        f"Seeded {created_studios} new studios ({updated_studios} updated), "
+        f"{created_images} new images ({updated_images} updated) and "
+        f"{created_equipment} new equipment items "
+        f"({updated_equipment} updated)."
     )
+    print(f"Deactivated {deactivated_studios} other studio(s).")
 
 
 run()

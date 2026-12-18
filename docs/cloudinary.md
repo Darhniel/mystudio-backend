@@ -109,6 +109,23 @@ curl.exe -X POST "http://127.0.0.1:8000/api/v1/studios/natural-light/images/" `
   -F "display_order=0"
 ```
 
+### Bulk upload from a directory
+
+For a photographer's delivery, upload every JPEG/PNG/WebP in a folder in
+filename order. Files go through the same service, so Cloudinary and PostgreSQL
+stay in sync.
+
+```powershell
+python manage.py add_studio_images the-loft-studio "C:\path\to\photos" --replace
+```
+
+- `--replace` removes the studio's existing images **after** every upload
+  succeeds, so a rejected file does not leave an empty gallery.
+- Omit `--replace` to append the new photos after the current ones.
+- Generated alt text is `<studio name> — photo N`; use `--alt-prefix` to change
+  the prefix. Metadata can be edited afterwards through the API.
+- If an upload fails, images already stored by that run are removed again.
+
 Failure responses:
 
 | Status | Meaning |
