@@ -9,8 +9,9 @@
 .env.*.local
 # Every other .env variant is a secret file as well.
 .env.*
-# The template is committed on purpose; only real files are ignored.
+# The templates are committed on purpose; only real files are ignored.
 !.env.example
+!.env.production.example
 *.pem
 *.key
 google-credentials.json

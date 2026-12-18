@@ -140,6 +140,14 @@ MAILERS = {
 }
 
 # ---------------------------------------------------------------------------
+# Housekeeping (optional external scheduler, e.g. Render free web service)
+# ---------------------------------------------------------------------------
+# When set, POST /api/v1/internal/housekeeping/ with the matching
+# X-Housekeeping-Token header expires lapsed payment holds and delivers the
+# transactional email outbox. Leave empty to keep the endpoint disabled (404).
+HOUSEKEEPING_TOKEN = env.str("HOUSEKEEPING_TOKEN", default="")
+
+# ---------------------------------------------------------------------------
 # Observability
 # ---------------------------------------------------------------------------
 SENTRY_DSN = env.str("SENTRY_DSN", default="")

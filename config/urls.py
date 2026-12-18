@@ -16,10 +16,15 @@ from drf_spectacular.views import (
 )
 
 from apps.common.api.permissions import ApiDocsAccessPermission
-from apps.common.api.views import APIRootAPIView, HealthCheckAPIView
+from apps.common.api.views import (
+    APIRootAPIView,
+    HealthCheckAPIView,
+    HousekeepingAPIView,
+)
 
 api_v1_patterns = [
     path("auth/", include("apps.accounts.api.urls")),
+    path("internal/housekeeping/", HousekeepingAPIView.as_view(), name="housekeeping"),
     path("studios/", include("apps.studios.api.urls")),
     path("equipment/", include("apps.equipment.api.urls")),
     path("admin/studios/", include("apps.studios.api.admin_urls")),

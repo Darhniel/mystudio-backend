@@ -504,6 +504,19 @@ minimum (see `pytest.ini`); the suite currently runs at roughly 94%.
 - `python manage.py check --deploy` must report no issues before deploying.
 - Production requires a PostgreSQL `DATABASE_URL`; development does too, so
   schema changes are never validated against a different database engine.
+- **Render free web service:** use `build.sh` as the build command (it installs
+  dependencies, migrates, and collects static files), the gunicorn command from
+  `deploy/vercel-render/README.md` as the start command, `.python-version` for
+  Python 3.14, and a Render Key Value / Upstash Redis URL for `CACHE_URL`.
+- Render free blocks outbound SMTP (ports 25/465/587). Booking emails are sent
+  through the Resend HTTPS API, so they work; set `EMAIL_HOST=smtp.resend.com`
+  (validated at startup) and leave `ADMINS` unset. Upgrade to a paid instance if
+  Django's own SMTP mail is needed.
+- Render free has no shell or cron. Set `HOUSEKEEPING_TOKEN` and have an
+  external scheduler (e.g. cron-job.org every 5 minutes) POST to
+  `/api/v1/internal/housekeeping/` with the `X-Housekeeping-Token` header to
+  expire lapsed payment holds and deliver the email outbox. Full walkthrough:
+  `../deploy/vercel-render/README.md`.
 
 ## Troubleshooting
 

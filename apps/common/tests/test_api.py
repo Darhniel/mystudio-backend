@@ -13,6 +13,7 @@ pytestmark = pytest.mark.django_db
 
 API_ROOT_URL = "/api/v1/"
 HEALTH_URL = "/api/v1/health/"
+HOUSEKEEPING_URL = "/api/v1/internal/housekeeping/"
 
 
 def test_api_root_is_public_json(api_client):
@@ -111,3 +112,77 @@ def test_cors_credentials_are_disabled():
     from django.conf import settings
 
     assert settings.CORS_ALLOW_CREDENTIALS is False
+
+
+@override_settings(HOUSEKEEPING_TOKEN="")
+def test_housekeeping_is_disabled_without_a_configured_token(api_client):
+    response = api_client.post(
+        HOUSEKEEPING_URL, HTTP_X_HOUSEKEEPING_TOKEN="anything"
+    )
+
+    assert response.status_code == 404
+
+
+@override_settings(HOUSEKEEPING_TOKEN="test-housekeeping-token")
+def test_housekeeping_rejects_a_missing_or_wrong_token(api_client):
+    assert api_client.post(HOUSEKEEPING_URL).status_code == 404
+    assert (
+        api_client.post(
+            HOUSEKEEPING_URL, HTTP_X_HOUSEKEEPING_TOKEN="wrong-token"
+        ).status_code
+        == 404
+    )
+
+
+@override_settings(HOUSEKEEPING_TOKEN="test-housekeeping-token")
+def test_housekeeping_runs_both_scheduled_jobs(api_client):
+    with (
+        mock.patch(
+            "apps.common.api.views.expire_pending_bookings_batch",
+            return_value=2,
+        ) as expire,
+        mock.patch(
+            "apps.common.api.views.process_email_outbox_batch",
+            return_value=3,
+        ) as outbox,
+    ):
+        response = api_client.post(
+            HOUSEKEEPING_URL,
+            HTTP_X_HOUSEKEEPING_TOKEN="test-housekeeping-token",
+        )
+
+    assert response.status_code == 200
+    assert response.data == {
+        "status": "ok",
+        "expired_bookings": 2,
+        "emails_sent": 3,
+    }
+    expire.assert_called_once_with()
+    outbox.assert_called_once_with()
+
+
+@override_settings(HOUSEKEEPING_TOKEN="test-housekeeping-token")
+def test_housekeeping_continues_after_one_job_fails(api_client):
+    with (
+        mock.patch(
+            "apps.common.api.views.expire_pending_bookings_batch",
+            side_effect=RuntimeError("boom"),
+        ),
+        mock.patch(
+            "apps.common.api.views.process_email_outbox_batch",
+            return_value=4,
+        ) as outbox,
+    ):
+        response = api_client.post(
+            HOUSEKEEPING_URL,
+            HTTP_X_HOUSEKEEPING_TOKEN="test-housekeeping-token",
+        )
+
+    assert response.status_code == 500
+    assert response.data == {
+        "status": "error",
+        "expired_bookings": 0,
+        "emails_sent": 4,
+        "failed_jobs": ["expire_pending_bookings"],
+    }
+    outbox.assert_called_once_with()
