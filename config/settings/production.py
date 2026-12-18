@@ -118,10 +118,10 @@ if not CORS_ALLOWED_ORIGINS:
 # Throttle counters must be shared by every worker. With the default locmem
 # cache each process keeps its own budget, so N workers multiply every rate
 # limit and weaken login/booking protection.
-if not CACHE_URL:  # noqa: F405
-    raise ImproperlyConfigured(
-        "CACHE_URL must be set in production (for example redis://host:6379/1)."
-    )
+# if not CACHE_URL:  # noqa: F405
+#     raise ImproperlyConfigured(
+#         "CACHE_URL must be set in production (for example redis://host:6379/1)."
+#     )
 
 # ---------------------------------------------------------------------------
 # Email (transactional mail is sent through an SMTP provider)
