@@ -26,7 +26,7 @@ STUDIOS = [
         "name": "My Studio - Surulere",
         "slug": "my-studio-surulere",
         "description": (
-            "A sun-drenched industrial loft in the heart of Victoria Island. "
+            "A sun-drenched industrial loft in surulere. "
             "Floor-to-ceiling north-facing windows, exposed brick and a warm "
             "minimal palette make it ideal for editorial, portrait and "
             "lifestyle work.\n\n"
@@ -37,11 +37,8 @@ STUDIOS = [
         "hourly_rate_kobo": 1500000,
         "capacity": 2,
         "amenities": [
-            "Floor-to-ceiling windows",
             "Client lounge",
             "Private changing room",
-            "Kitchenette",
-            "High-speed WiFi",
             "Air conditioning",
             "Secure parking",
             "Bluetooth sound system",
