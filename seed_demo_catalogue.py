@@ -30,8 +30,7 @@ STUDIOS = [
             "Floor-to-ceiling north-facing windows, exposed brick and a warm "
             "minimal palette make it ideal for editorial, portrait and "
             "lifestyle work.\n\n"
-            "The space includes a client lounge, a private changing room and a "
-            "fully stocked kitchenette, so a full-day shoot runs without "
+            "The space includes a client lounge with a private changing room so a full-day shoot runs without "
             "leaving the building."
         ),
         "hourly_rate_kobo": 1500000,
